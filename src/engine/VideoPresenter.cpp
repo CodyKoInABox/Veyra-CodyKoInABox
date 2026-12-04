@@ -1,4 +1,5 @@
 #include "veyra/engine/VideoPresenter.h"
+#include "veyra/engine/PrepareAheadGate.h"
 #include "veyra/engine/DoviCurveAdapter.h" // custom: Dolby Vision level 1 -> curve
 #include "veyra/engine/PresentationGeometry.h"
 #include "veyra/pipeline/EnhanceGraph.h"
@@ -344,9 +345,14 @@ bool VideoPresenter::preparedStillCurrent(){
     if(!sink_.currentBackBuffer(&index)||index!=prepared_.backBuffer)return false;
     return SUCCEEDED(presentationDevice_?presentationDevice_->GetDeviceRemovedReason():S_OK);
 }
+bool VideoPresenter::captureBlocksPrepareAhead() const {
+    return blocksPrepareAhead(capture_!=nullptr,capture_&&capture_->needsFrame(),capture_&&capture_->liveConsumer());
+}
 bool VideoPresenter::present(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& sharedRing,pipeline::EnhanceGraph& graph,unsigned slot,bool generated,bool referencesValid,int comparison,bool baseReference,float split,pipeline::FrameIdentity identity,PreviewView view,int64_t sourcePts100ns,bool retainUnchanged) {
     if(prepared_.valid){
-        const bool same=!retainUnchanged&&prepared_.slot==slot&&prepared_.generated==generated&&prepared_.referencesValid==referencesValid&&
+        // A blit recorded before a live consumer is armed has no capture commands.
+        // Drop it and draw again inside this present so the stamp is the flip.
+        const bool same=!captureBlocksPrepareAhead()&&!retainUnchanged&&prepared_.slot==slot&&prepared_.generated==generated&&prepared_.referencesValid==referencesValid&&
             prepared_.comparison==comparison&&prepared_.baseReference==baseReference&&prepared_.split==split&&
             prepared_.identity==identity&&prepared_.view==view&&prepared_.pts==sourcePts100ns;
         if(same&&preparedStillCurrent()){
@@ -364,12 +370,16 @@ bool VideoPresenter::present(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& 
 bool VideoPresenter::prepareAhead(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& sharedRing,pipeline::EnhanceGraph& graph,unsigned slot,bool generated,bool referencesValid,int comparison,bool baseReference,float split,pipeline::FrameIdentity identity,PreviewView view,int64_t sourcePts100ns){
     static const bool disabled=GetEnvironmentVariableW(L"VEYRA_TEST_NO_PREBLIT",nullptr,0)!=0;
     if(disabled)return false;
+    // needsFrame() is false once the virtual camera has a picture and LiveRecorder
+    // never overrides it, so the old check let prepare-ahead stamp each real /
+    // generated pair 2-3 ms apart. CameraGrid then kept one frame (#526).
+    const bool blocked=captureBlocksPrepareAhead();
     if(prepared_.valid){
-        if(prepared_.slot==slot&&prepared_.generated==generated&&prepared_.identity==identity&&prepared_.view==view&&
+        if(!blocked&&prepared_.slot==slot&&prepared_.generated==generated&&prepared_.identity==identity&&prepared_.view==view&&
            prepared_.comparison==comparison&&prepared_.referencesValid==referencesValid&&prepared_.pts==sourcePts100ns)return true;
         prepared_.valid=false;++preblitDiscards_;
     }
-    if(!presentationQueue_||sink_.xess()||comparison||frameStatsCorner_>=0||(capture_&&capture_->needsFrame())||
+    if(blocked||!presentationQueue_||sink_.xess()||comparison||frameStatsCorner_>=0||
        latestDovi_.valid||!hasPresented_)return false;
     return presentImpl(ctx,sharedRing,graph,slot,generated,referencesValid,comparison,baseReference,split,identity,view,sourcePts100ns,false,true);
 }

@@ -96,6 +96,9 @@ public:
     // nothing can be saved. status().saved counts the finished clips.
     bool saveReplay(const std::wstring& directory,std::wstring& error);
     bool active() const;
+    // Armed for the whole recording or replay session, including after the
+    // first frame. prepareAhead must not stamp those frames early (#526).
+    bool liveConsumer() const override { return active(); }
     RecordingStatus status() const;
     // Engine thread: the presented frame rate, used for rate control when
     // every presented frame is recorded.

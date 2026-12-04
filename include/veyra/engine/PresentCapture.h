@@ -24,6 +24,11 @@ public:
     };
     virtual ~PresentCapture()=default;
     virtual bool needsFrame() const {return false;}
+    // True for the whole time a live output is armed and will stamp frames
+    // inside record() (virtual camera, recording, instant replay). needsFrame()
+    // is only the first camera frame or a one-shot screenshot, so an early
+    // present blit must also stay off while this is true (#526).
+    virtual bool liveConsumer() const {return false;}
     // true: commands were recorded into `list`; submitted() or discarded() follows.
     virtual bool record(ID3D12GraphicsCommandList* list,const Frame& frame)=0;
     // The list was submitted; this fence point covers the recorded commands.
@@ -40,6 +45,7 @@ class PresentCaptureFanout final : public PresentCapture {
 public:
     PresentCaptureFanout(PresentCapture& first,PresentCapture& second):first_(first),second_(second){}
     bool needsFrame()const override{return first_.needsFrame()||second_.needsFrame();}
+    bool liveConsumer()const override{return first_.liveConsumer()||second_.liveConsumer();}
     bool record(ID3D12GraphicsCommandList* list,const Frame& frame) override {
         const bool a=first_.record(list,frame);
         const bool b=second_.record(list,frame);

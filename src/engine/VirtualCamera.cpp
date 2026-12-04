@@ -425,6 +425,7 @@ VirtualCameraStatus VirtualCamera::status()const{
     {std::lock_guard lock(s.textMutex);out.error=s.error;out.setupError=s.setupError;}return out;
 }
 bool VirtualCamera::needsFrame()const{return state_->armed.load()&&state_->width.load()==0;}
+bool VirtualCamera::liveConsumer()const{return state_->armed.load();}
 bool VirtualCamera::record(ID3D12GraphicsCommandList* list,const Frame& frame){
     auto& s=*state_;if(!s.armed.load()||!list||!frame.texture||s.pending)return false;
     // The rate the consumer negotiated (its camera format), within the user's cap; 60 until

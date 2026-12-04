@@ -23,7 +23,11 @@ endif()
 # Linux: the OBS filter module only. Every target below is COM / D3D11 / D3D12
 # / Win32 bound, so the portable part of the pipeline lives in linux/ instead
 # of growing ifdefs through 100k lines of Windows code. See docs/OBS_FILTER.md.
+# The cadence test is standard C++20 (CameraGrid + the prepare-ahead gate).
 # ---------------------------------------------------------------------------
+add_executable(veyra_camera_grid_cadence_tests tests/unit/CameraGridCadenceTests.cpp)
+target_compile_features(veyra_camera_grid_cadence_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_camera_grid_cadence_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 if(NOT WIN32)
   add_subdirectory(linux/obs)
   return()

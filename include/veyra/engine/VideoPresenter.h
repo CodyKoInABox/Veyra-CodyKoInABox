@@ -50,7 +50,8 @@ public:
     // only flips. The blit used to start 1.7-2 ms after the deadline whenever a VFG
     // job held the GPU. Same commands, same buffer: only their time moves. Returns
     // false (nothing done) when not eligible: no independent presentation queue,
-    // XeSS, comparison, the stats corner, a recording/camera tap, Dolby Vision or
+    // XeSS, comparison, the stats corner, an armed virtual camera / recording /
+    // instant replay (or any capture that still needs a frame), Dolby Vision or
     // HDR10+ dynamic metadata, a pending resize or move, or no DXGI capacity yet.
     // A prepared frame that is not presented next is simply re-blitted over (no
     // Present happened). VEYRA_TEST_NO_PREBLIT=1 turns it off.
@@ -184,6 +185,10 @@ private:
     int displayCompositionMode_=-1;
     double displayScanoutP95Ms_=-1;
     bool providerOwnedPresentation_=false;
+    // Early blit records capture commands before the flip. A one-shot
+    // (needsFrame) or an armed live output stamps inside record(), so the
+    // blit has to wait until present() (#526).
+    bool captureBlocksPrepareAhead() const;
     PresentCapture* capture_=nullptr;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> presentationQueue_;
     Microsoft::WRL::ComPtr<ID3D12Fence> presentationFence_;
