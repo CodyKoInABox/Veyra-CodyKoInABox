@@ -121,15 +121,18 @@ int main() {
         "Normal is not TIME_CRITICAL");
 
     // Fence watcher regression: watchRuns() must not reintroduce TIME_CRITICAL.
-    // Path layout matches a repo-root or build/ working directory on this tree.
-    const char* candidates[] = {
-        "src/pipeline/VfgBackend.cpp",
-        "../src/pipeline/VfgBackend.cpp",
-        "../../src/pipeline/VfgBackend.cpp",
-    };
+    // Prefer VEYRA_SOURCE_DIR from CMake (out-of-tree CI builds), then relative paths.
+    std::string candidates[4];
+    size_t candidateCount = 0;
+#if defined(VEYRA_SOURCE_DIR)
+    candidates[candidateCount++] = std::string(VEYRA_SOURCE_DIR) + "/src/pipeline/VfgBackend.cpp";
+#endif
+    candidates[candidateCount++] = "src/pipeline/VfgBackend.cpp";
+    candidates[candidateCount++] = "../src/pipeline/VfgBackend.cpp";
+    candidates[candidateCount++] = "../../src/pipeline/VfgBackend.cpp";
     bool scannedWatcher = false;
-    for (const char* path : candidates) {
-        std::ifstream in(path, std::ios::binary);
+    for (size_t i = 0; i < candidateCount; ++i) {
+        std::ifstream in(candidates[i], std::ios::binary);
         if (!in) continue;
         const std::string text((std::istreambuf_iterator<char>(in)), {});
         check(text.find("THREAD_PRIORITY_TIME_CRITICAL") == std::string::npos,
