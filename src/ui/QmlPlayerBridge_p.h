@@ -116,6 +116,9 @@ namespace Gdiplus { using std::min; using std::max; }
 #include "veyra/source/DeckLinkCapture.h"
 #include "veyra/source/CaptureSignalProbe.h"
 #include "veyra/source/ScreenCaptureSource.h"
+#if defined(VEYRA_ENABLE_REMOTEPLAY) || defined(VEYRA_ENABLE_XBOX)
+#include "veyra/remoteplay/ControllerInput.h"
+#endif
 
 namespace veyra::ui {
 class VirtualCaptureAudioSetup;
@@ -540,6 +543,12 @@ struct QmlPlayerBridge::Impl {
     std::atomic<bool> ps5Done{false};
     bool ps5Busy = false;
     QTimer* controllerTimer = nullptr;
+#if defined(VEYRA_ENABLE_REMOTEPLAY) || defined(VEYRA_ENABLE_XBOX)
+    // Physical pad used by PS5 / Xbox / Moonlight when those components are enabled.
+    // The saved gamepadButtonMap preference is applied here so third-party pads can
+    // click the touchpad via SDL Misc1 / paddles.
+    remoteplay::ControllerInput controller;
+#endif
     // PS5 controller control (capture card dialog).
     QTimer* ps5ControlTimer = nullptr;
     QVariantMap ps5ControlState;

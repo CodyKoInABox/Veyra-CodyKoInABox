@@ -102,6 +102,7 @@ QmlPlayerBridge::QmlPlayerBridge(engine::EngineController& engine, std::filesyst
     // The compute GPU decides which effects exist, so it is settled before
     // anything below samples the capabilities or restores the saved chain.
     impl_->loadPrefs();
+    applySavedGamepadButtonMap();
     gameSub_->setTraditionalChinese(i18n::current() == QLatin1String("zh-TW"));
     gameSub_->setSourceLabels(tr("Radio:") + QChar(0x00a0), tr("Podcast:") + QChar(0x00a0));
     gameSub_->setOffsetMs(gameSubOffsetMs());
