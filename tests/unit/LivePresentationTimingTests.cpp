@@ -2911,6 +2911,8 @@ int main(){
     }
     {
         using veyra::engine::CudaSliceGuard;
+        using veyra::engine::LatencyProfile;
+        using veyra::engine::cudaSliceGuardIntentionalHold;
         CudaSliceGuard g;
         check(g.enabled && g.lo100ns == 11000 && g.hi100ns == 23000 && g.probe100ns == 0,
               "CudaSliceGuard defaults to enabled with [1.1, 2.3] ms window and probe=0");
@@ -2931,11 +2933,28 @@ int main(){
               g.holdUntil(runStart, runStart + 19700) == 0,
               "CudaSliceGuard::holdUntil returns 0 when enabled=false and probe=0");
 
+        g.enabled = true;
+        check(cudaSliceGuardIntentionalHold(LatencyProfile::Balanced) &&
+              cudaSliceGuardIntentionalHold(LatencyProfile::Smooth) &&
+              !cudaSliceGuardIntentionalHold(LatencyProfile::UltraLow),
+              "CudaSliceGuard intentional hold stays on for Balanced/Smooth and opts out under UltraLow");
+        check(g.holdUntil(runStart, runStart + 19700, cudaSliceGuardIntentionalHold(LatencyProfile::Balanced)) == runStart + 23000 &&
+              g.holdUntil(runStart, runStart + 19700, cudaSliceGuardIntentionalHold(LatencyProfile::Smooth)) == runStart + 23000,
+              "Balanced and Smooth CudaSliceGuard still hold inside the HAGS window");
+        check(g.holdUntil(runStart, runStart + 11000, cudaSliceGuardIntentionalHold(LatencyProfile::UltraLow)) == 0 &&
+              g.holdUntil(runStart, runStart + 19700, cudaSliceGuardIntentionalHold(LatencyProfile::UltraLow)) == 0 &&
+              g.holdUntil(runStart, runStart + 22999, false) == 0,
+              "UltraLow CudaSliceGuard skips the intentional [1.1, 2.3) ms hold");
+
+        g.enabled = false;
         g.probe100ns = 19700;
         check(g.holdUntil(runStart, runStart + 5000) == runStart + 19700 &&
               g.holdUntil(runStart, runStart + 19699) == runStart + 19700 &&
               g.holdUntil(runStart, runStart + 19700) == 0,
               "CudaSliceGuard::holdUntil honors probe100ns > 0 even when enabled=false");
+        check(g.holdUntil(runStart, runStart + 5000, false) == runStart + 19700 &&
+              g.holdUntil(runStart, runStart + 19699, cudaSliceGuardIntentionalHold(LatencyProfile::UltraLow)) == runStart + 19700,
+              "CudaSliceGuard probe calibration still holds under UltraLow intentionalHold=false");
     }
     return failed?1:0;
 }

@@ -11842,9 +11842,9 @@
    "en": "Ultra-Low Latency"
   },
   {
-   "zh": "极速竞技：跳过非补帧防抖缓冲、缩短补帧滞后储备，送显更早",
+   "zh": "极速竞技：跳过非补帧防抖缓冲、缩短补帧滞后储备，并关闭 CUDA 时间片送显守护，送显更早",
    "src": "qml/NvidiaLowLatencyEditor.qml",
-   "en": "Ultra-Low Latency: bypasses non-FG jitter buffering and trims the FG lag reserve so frames are presented earlier"
+   "en": "Ultra-Low Latency: bypasses non-FG jitter buffering, trims the FG lag reserve, and skips the CUDA slice Present hold so frames are presented earlier"
   },
   {
    "zh": "极高",

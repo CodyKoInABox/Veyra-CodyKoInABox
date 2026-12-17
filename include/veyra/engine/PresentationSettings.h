@@ -18,6 +18,12 @@ enum class NvidiaLowLatency : unsigned { Off=0, On=1 };
 enum class LatencyProfile : unsigned { Balanced=0, UltraLow=1, Smooth=2 };
 constexpr NvidiaLowLatency savedNvidiaLowLatency(int value){return value==1||value==2?NvidiaLowLatency::On:NvidiaLowLatency::Off;}
 constexpr LatencyProfile savedLatencyProfile(int value){return value==1?LatencyProfile::UltraLow:value==2?LatencyProfile::Smooth:LatencyProfile::Balanced;}
+// HAGS CUDA-slice Present hold (CudaSliceGuard): Balanced and Smooth keep the
+// intentional [1.1, 2.3) ms window. UltraLow opts out so competitive capture can
+// avoid that up-to-~1.2 ms delay; probe calibration still holds either way.
+constexpr bool cudaSliceGuardIntentionalHold(LatencyProfile profile){
+    return profile!=LatencyProfile::UltraLow;
+}
 struct PresentationSettings {
     // One in-flight batch on live preview when set. It does not by itself
     // change DXGI MaximumFrameLatency: that is 1 only while explicit VSync
@@ -37,7 +43,8 @@ struct PresentationSettings {
     NvidiaLowLatency nvidiaLowLatency=NvidiaLowLatency::Off;
     // Live capture latency policy: Balanced (default), UltraLow (competitive:
     // bypass non-FG pacer, tighter FG lag reserve, faster phase slew, VRR
-    // tearing when applicable; never NVIDIA Boost), Smooth (cinema anti-jitter).
+    // tearing when applicable, skip CudaSliceGuard intentional hold; never
+    // NVIDIA Boost), Smooth (cinema anti-jitter; keeps CudaSliceGuard).
     LatencyProfile latencyProfile=LatencyProfile::Balanced;
     // Present scaling quality: true = Lanczos-2 AA / Catmull-Rom (default, sharp fullscreen),
     // false = bilinear fast path (opt-in power/GPU saving).
