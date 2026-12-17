@@ -22,6 +22,10 @@ namespace veyra::engine {
 // in the window. The CUDA run start is the VFG worker's host-clock observation of its
 // producer fence (VfgBackend::cudaRunStartHost100ns), so the window is in host time.
 //
+// UltraLow capture latency opts out of this intentional hold (see
+// cudaSliceGuardIntentionalHold): Balanced/Smooth keep HAGS safety; UltraLow avoids
+// the up-to-~1.2 ms Present/preblit delay. Probe mode still holds for calibration.
+//
 // VEYRA_TEST_CUDA_SLICE_GUARD=0 turns the guard off; "lo,hi" (ms) sets the window.
 // VEYRA_TEST_CUDA_SLICE_PROBE_MS=x (test only) instead holds every packet that would
 // go out less than x ms into a CUDA run until exactly x ms, to sweep for the race.
@@ -31,11 +35,12 @@ struct CudaSliceGuard {
     int64_t probe100ns=0;
 
     // Time to hold the packet until, or 0 to send it now.
-    int64_t holdUntil(int64_t runStart,int64_t now)const{
+    // intentionalHold=false (UltraLow) skips the [lo,hi) window; probe still applies.
+    int64_t holdUntil(int64_t runStart,int64_t now,bool intentionalHold=true)const{
         if(runStart<=0||now<runStart)return 0;
         const int64_t into=now-runStart;
         if(probe100ns>0)return into<probe100ns?runStart+probe100ns:0;
-        if(!enabled)return 0;
+        if(!enabled||!intentionalHold)return 0;
         return into>=lo100ns&&into<hi100ns?runStart+hi100ns:0;
     }
 

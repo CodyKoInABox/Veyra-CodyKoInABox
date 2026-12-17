@@ -154,6 +154,10 @@ int main() {
     check(realFrameGapPolicy(true, false, true) == RealFrameGapPolicy::CapToRefresh, "tearing without UltraLow keeps one refresh of the generated frame");
     check(realFrameGapPolicy(false, true, true) == RealFrameGapPolicy::CapToRefresh, "UltraLow on fixed VSync still keeps a refresh between the two frames");
     check(realFrameGapPolicy(false, false, false) == RealFrameGapPolicy::KeepPts, "an unknown refresh leaves the PTS slot");
+    check(cudaSliceGuardIntentionalHold(LatencyProfile::Balanced) &&
+          cudaSliceGuardIntentionalHold(LatencyProfile::Smooth) &&
+          !cudaSliceGuardIntentionalHold(LatencyProfile::UltraLow),
+          "CudaSliceGuard intentional hold stays on for Balanced/Smooth and opts out under UltraLow");
     check(realFramePresentDeadline100ns(realDue, generatedDue, refresh200, RealFrameGapPolicy::CapToRefresh) == generatedDue + refresh200,
           "200 Hz caps the 8.333 ms slot at one 5 ms refresh");
     check(realFramePresentDeadline100ns(realDue, generatedDue, refresh60, RealFrameGapPolicy::CapToRefresh) == realDue,

@@ -5190,7 +5190,8 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         auto prepareAhead=[&](const pipeline::BatchFrame& item,bool generated){
                             if((!isCapture&&!fileGpuHeadroom)||s.prepared==s.next+1||!item.lease)return false;
                             // Its blit would land in the slice window: leave it to a later step or the present.
-                            if(sliceGuard.holdUntil(graph->vfgCudaRunStartHost100ns(),host100ns())>0){++slicePrepareSkips;return false;}
+                            // UltraLow skips the intentional hold (cudaSliceGuardIntentionalHold).
+                            if(sliceGuard.holdUntil(graph->vfgCudaRunStartHost100ns(),host100ns(),!ultraLowLatency)>0){++slicePrepareSkips;return false;}
                             presenter->reflexFrame(watch->reflexFrame);
                             presenter->observeHdrCoverage(hdrCoverageObserved_.load());
                             if(presenter->prepareAhead(ctx,ring,*graph,item.lease->slot,generated,item.lease->referencesValid,comparisonMode_,comparisonBase_,comparisonSplit_,item.identity,previewView(),item.pts100ns)){
@@ -5572,14 +5573,16 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                             {
                                 if(s.sliceHoldFor!=s.next+1){s.sliceHoldFor=s.next+1;s.sliceHolds=0;}
                                 const auto sliceNow=host100ns();
-                                const auto hold=sliceGuard.holdUntil(graph->vfgCudaRunStartHost100ns(),sliceNow);
+                                // Balanced/Smooth keep the HAGS window; UltraLow opts out of the
+                                // intentional hold (probe calibration still applies).
+                                const auto hold=sliceGuard.holdUntil(graph->vfgCudaRunStartHost100ns(),sliceNow,!ultraLowLatency);
                                 const bool nativeCudaVfgActive=options.fg&&
                                     options.settings.frameGenerationBackend==FrameGenerationBackend::Vfg&&
                                     !graph->amdVfgActive();
                                 if(nativeCudaVfgActive&&sliceNow>=nextSliceLog){
                                     nextSliceLog=sliceNow+100000000;
-                                    veyra::log::info("cuda-slice-guard",std::format("enabled={} windowMs={:.2f}-{:.2f} probeMs={:.2f} holds={} prepareSkips={} (session totals; host time from the VFG CUDA run start)",
-                                        sliceGuard.enabled,double(sliceGuard.lo100ns)/10000,double(sliceGuard.hi100ns)/10000,double(sliceGuard.probe100ns)/10000,
+                                    veyra::log::info("cuda-slice-guard",std::format("enabled={} intentional={} ultraLow={} windowMs={:.2f}-{:.2f} probeMs={:.2f} holds={} prepareSkips={} (session totals; host time from the VFG CUDA run start)",
+                                        sliceGuard.enabled,!ultraLowLatency,ultraLowLatency?1:0,double(sliceGuard.lo100ns)/10000,double(sliceGuard.hi100ns)/10000,double(sliceGuard.probe100ns)/10000,
                                         sliceHoldCount,slicePrepareSkips));
                                 }
                                 // A held display-locked frame must still make its refresh.
