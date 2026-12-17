@@ -2,6 +2,8 @@
 
 #include <cstdio>
 #include <cwchar>
+#include <fstream>
+#include <string>
 
 namespace {
 int failures = 0;
@@ -95,6 +97,50 @@ int main() {
     check(win32ThreadPriority(ThreadPriorityClass::BelowNormal) == -1, "below-normal value");
     check(win32ThreadPriority(ThreadPriorityClass::Normal) == 0, "normal value");
     check(win32ThreadPriority(ThreadPriorityClass::AboveNormal) == 1, "above-normal value");
+
+    // Win32 THREAD_PRIORITY_HIGHEST / TIME_CRITICAL. Policy never emits these:
+    // they sit in the realtime band and starve capture/present/UI (and the VFG
+    // fence watcher must use VfgWorker / Playback instead of TIME_CRITICAL).
+    constexpr int kWin32Highest = 2;
+    constexpr int kWin32TimeCritical = 15;
+    const ThreadRole roles[] = {
+        ThreadRole::Ui, ThreadRole::CaptureDelivery, ThreadRole::GraphOwner,
+        ThreadRole::VfgWorker, ThreadRole::AudioRender, ThreadRole::LiveDecode,
+        ThreadRole::FileDecode, ThreadRole::Demux, ThreadRole::VirtualCamera,
+        ThreadRole::Logging, ThreadRole::Diagnostics, ThreadRole::Background,
+        ThreadRole::Input,
+    };
+    for (ThreadRole role : roles) {
+        const int win32 = win32ThreadPriority(scheduleFor(role).priority);
+        check(win32 != kWin32Highest && win32 != kWin32TimeCritical,
+            "no role maps to HIGHEST or TIME_CRITICAL");
+    }
+    check(win32ThreadPriority(ThreadPriorityClass::AboveNormal) < kWin32Highest,
+        "AboveNormal stays below HIGHEST");
+    check(win32ThreadPriority(ThreadPriorityClass::Normal) != kWin32TimeCritical,
+        "Normal is not TIME_CRITICAL");
+
+    // Fence watcher regression: watchRuns() must not reintroduce TIME_CRITICAL.
+    // Path layout matches a repo-root or build/ working directory on this tree.
+    const char* candidates[] = {
+        "src/pipeline/VfgBackend.cpp",
+        "../src/pipeline/VfgBackend.cpp",
+        "../../src/pipeline/VfgBackend.cpp",
+    };
+    bool scannedWatcher = false;
+    for (const char* path : candidates) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) continue;
+        const std::string text((std::istreambuf_iterator<char>(in)), {});
+        check(text.find("THREAD_PRIORITY_TIME_CRITICAL") == std::string::npos,
+            "VfgBackend fence watcher must not use TIME_CRITICAL");
+        check(text.find("ThreadScheduleScope") != std::string::npos &&
+                text.find("ThreadRole::VfgWorker") != std::string::npos,
+            "VfgBackend schedules the fence watcher via VfgWorker / Playback");
+        scannedWatcher = true;
+        break;
+    }
+    check(scannedWatcher, "located VfgBackend.cpp for fence-watcher priority scan");
 
     std::printf("%s cpu thread policy\n", failures ? "FAIL" : "PASS");
     return failures ? 1 : 0;
