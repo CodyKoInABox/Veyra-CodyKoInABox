@@ -44,6 +44,7 @@
 #include "veyra/pipeline/GpuPassUtils.h"
 #include "veyra/core/SceneCadenceAnalyzer.h"
 #include "veyra/pipeline/FrameBatch.h"
+#include "veyra/pipeline/GeneratedFramePool.h"
 #include "veyra/engine/EnhancementSettings.h"
 #include "veyra/engine/ContentCadence.h"
 #include "veyra/diagnostics/GpuTimer.h"
@@ -88,10 +89,7 @@ struct ColorDescription;
 // Decoded-surface view for the D3D11VA ingress (defined in FramePacket.h).
 struct HardwareSurfaceInput;
 
-// One generated texture per (parity, subframe), through seven subframes at 8X.
-// Each backend keeps its own supported multiplier and resource requirements.
-inline constexpr unsigned kGeneratedPoolSlots=2*(FrameBatch::Capacity-1);
-inline constexpr unsigned kOutputPoolSlots=2+kGeneratedPoolSlots;
+// kGeneratedPoolSlots / kOutputPoolSlots / generatedPoolSlotsUsed: GeneratedFramePool.h
 
 struct EnhanceGraphDesc {
     uint32_t sourceWidth = 0;

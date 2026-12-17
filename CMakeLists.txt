@@ -258,6 +258,13 @@ target_compile_features(veyra_rtx4060ti_profile_tests PRIVATE cxx_std_20)
 target_include_directories(veyra_rtx4060ti_profile_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 veyra_apply_warnings(veyra_rtx4060ti_profile_tests)
 
+# Generated-frame pool sizing for FG off vs on. Header only: no D3D12 device.
+add_executable(veyra_generated_frame_pool_tests tests/unit/GeneratedFramePoolTests.cpp)
+target_compile_features(veyra_generated_frame_pool_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_generated_frame_pool_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+veyra_apply_warnings(veyra_generated_frame_pool_tests)
+add_test(NAME veyra_generated_frame_pool COMMAND veyra_generated_frame_pool_tests)
+
 # Capture-path pictureCompare arming for ContentRate / UltraLow. Header only.
 add_executable(veyra_capture_picture_compare_tests tests/unit/CapturePictureCompareTests.cpp)
 target_compile_features(veyra_capture_picture_compare_tests PRIVATE cxx_std_20)
@@ -1822,6 +1829,8 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
   # The compare page's arithmetic test is built with the player, so the CI
   # ctest step (which runs every registered test) always has its executable.
   add_dependencies(veyra_qml_ui veyra_version_compare_tests veyra_slowmo_delay_tests veyra_image_quality_tests)
+  # Generated-frame pool sizing (FG off vs on); same reason as the compare suites.
+  add_dependencies(veyra_qml_ui veyra_generated_frame_pool_tests)
   # Header-only suites from upstream 2.2.5, built with the player so Windows CI runs them.
   add_dependencies(veyra_qml_ui veyra_content_peak_tests veyra_hotkey_cycle_tests)
   # ContentRate / UltraLow pictureCompare policy: registered in ctest, built with the player.
