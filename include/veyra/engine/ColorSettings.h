@@ -87,11 +87,12 @@ struct ColorSettings {
     // reference, 2 = PQ. The plan forbids silently applying a display-referred
     // LUT to HDR content, so the choice is explicit and logged.
     int lutInputSpace=0;
-    // Per-section bypass (plan T3 "分组眼睛"): bit per colour page section -
-    // 0 亮, 1 颜色, 2 曲线, 3 混色器, 4 颜色分级, 5 校准, 6 LUT. A bypassed section
+    // Per-section bypass (plan T3 "Group eyes"): bit per color page section -
+    // 0 Light, 1 Color, 2 Curves, 3 Mixer, 4 Color Grading, 5 Calibration, 6 LUT. A bypassed section
     // is baked as neutral, so the user can A/B one group without losing its
     // numbers. Lives in the settings (not the UI) because it changes the pixels.
     uint32_t groupBypassMask=0;
+    bool afterNr=false; // List placement. Node mode uses the actual connections.
 
     bool operator==(const ColorSettings&)const=default;
     // Neutral means "renders exactly like no grading at all", ignoring the
@@ -100,6 +101,7 @@ struct ColorSettings {
     bool neutral()const{
         auto copy=*this;
         copy.enabled=false;
+        copy.afterNr=false;
         return copy==ColorSettings{};
     }
 
@@ -156,7 +158,7 @@ struct ColorSettings {
 // of the on-disk format - never reorder without a new version. The stream is
 // narrow UTF-8 (PresetStore owns the wide/UTF-8 conversion of lutPath) so this
 // header stays free of platform includes.
-inline void writeColorSettings(std::ostream& out,const ColorSettings& c,const std::string& lutPathUtf8){
+inline void writeColorSettings(std::ostream& out,const ColorSettings& c,const std::string& lutPathUtf8,bool placement=false){
     out<<(c.enabled?1:0)<<' '<<c.temperature<<' '<<c.tint<<' '<<c.exposure<<' '<<c.contrast<<' '<<c.highlights<<' '<<c.shadows<<' '<<c.whites<<' '<<c.blacks<<' '
        <<c.texture<<' '<<c.clarity<<' '<<c.dehaze<<' '<<c.vibrance<<' '<<c.saturation<<' '
        <<c.paramHighlights<<' '<<c.paramLights<<' '<<c.paramDarks<<' '<<c.paramShadows<<' '
@@ -177,11 +179,12 @@ inline void writeColorSettings(std::ostream& out,const ColorSettings& c,const st
     for(const auto& wheel:c.grading)out<<' '<<wheel.hue<<' '<<wheel.saturation<<' '<<wheel.luminance;
     for(float v:c.calibrationHue)out<<' '<<v;
     for(float v:c.calibrationSaturation)out<<' '<<v;
+    if(placement)out<<' '<<int(c.afterNr);
 }
 // `schemaVersion` is the *file* version: v18 files stop after the LUT reference,
 // v19 adds the per-section bypass mask. Callers pass their file's version so old
 // presets keep loading.
-inline bool readColorSettings(std::istream& in,ColorSettings& c,std::string& lutPathUtf8,int schemaVersion=19){
+inline bool readColorSettings(std::istream& in,ColorSettings& c,std::string& lutPathUtf8,int schemaVersion=19,bool placement=false){
     int blackWhite=0,enabled=0;
     if(!(in>>enabled>>c.temperature>>c.tint>>c.exposure>>c.contrast>>c.highlights>>c.shadows>>c.whites>>c.blacks
         >>c.texture>>c.clarity>>c.dehaze>>c.vibrance>>c.saturation
@@ -203,6 +206,7 @@ inline bool readColorSettings(std::istream& in,ColorSettings& c,std::string& lut
     for(auto& wheel:c.grading)if(!(in>>wheel.hue>>wheel.saturation>>wheel.luminance))return false;
     for(float& v:c.calibrationHue)if(!(in>>v))return false;
     for(float& v:c.calibrationSaturation)if(!(in>>v))return false;
+    if(placement){int after=0;if(!(in>>after)||after<0||after>1)return false;c.afterNr=after!=0;}
     return c.validate().empty();
 }
 } // namespace veyra::engine

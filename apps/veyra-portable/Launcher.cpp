@@ -62,7 +62,7 @@ FailureText failureText(FailureKind kind) {
     case FailureKind::Wait: return {L"wait", wait, L"Windows could not wait for the program to exit."};
     case FailureKind::ExitCode: return {L"exit-code", exitCode, L"Windows could not read the program's exit code."};
     case FailureKind::Loader: return {L"loader", start, L"Windows could not load the program."};
-    case FailureKind::Crash: return {L"crash", L"主程序在启动阶段意外退出。", L"The main program exited unexpectedly during startup."};
+    case FailureKind::Crash: return {L"crash", L"The main program quit unexpectedly during startup.", L"The main program exited unexpectedly during startup."};
     case FailureKind::Lock: return {L"lock", lock, L"Windows could not acquire the installation lock. Check access to the Veyra folder."};
     case FailureKind::Start: return {L"start", start, L"Windows could not start the program."};
     }
@@ -224,32 +224,85 @@ bool instanceNotice(instance::Notice notice, DWORD pid, const fs::path& dump) {
     std::wstring message;
     if (notice == instance::Notice::EndPending) {
         message = identifier
-            + L" 仍未退出，Windows 可能还在等待设备操作结束。如果使用 USB 采集卡，请重新插拔后再打开；必要时请在任务管理器中检查并结束该进程，问题仍在时请重启电脑。\n\n"
+            + L" is still running. Windows may be waiting for a device operation to finish. If you use a USB capture card, unplug it and plug it back in, then open Veyra again. If it is still stuck, end the process in Task Manager. Restart the PC if the problem remains.\n\n"
             + identifier + L" has not exited. Windows may still be waiting for a device operation. "
               L"If you use a USB capture card, reconnect it and open Veyra again; otherwise check and end this process in Task Manager, or restart Windows if the problem persists.";
     } else if (notice == instance::Notice::Hung) {
         message = identifier
-            + L" 未响应。请在任务管理器中检查并结束该进程，然后重新打开 Veyra。\n\n"
+            + L" is not responding. End the process in Task Manager, then open Veyra again.\n\n"
             + identifier + L" is not responding. Check and end this process in Task Manager, then open Veyra again.";
     } else if (notice == instance::Notice::StartingOrClosing) {
-        message = L"Veyra 正在打开或退出。请稍候再试。\nVeyra is starting or closing. Wait a moment and try again.";
+        message = L"Veyra is starting or closing. Wait a moment and try again.";
     } else {
-        message = L"Veyra 已经打开。请切换到原窗口继续使用。\nVeyra is already open. Switch to its window to continue.";
+        message = L"Veyra is already open. Switch to its window to continue.";
     }
-    if (!dump.empty()) message += L"\n\n反馈时请附上以下转储文件。\nAttach this dump when reporting the issue.\n" + dump.wstring();
+    if (!dump.empty()) message += L"\n\nAttach this dump when reporting the issue.\n" + dump.wstring();
     showError(message.c_str());
     return false;
 }
 
-fs::path resolveProfile(const fs::path& root, const fs::path& versions, const std::vector<std::wstring>& args) {
+fs::path resolveProfile(const fs::path& root, const std::vector<std::wstring>& args) {
     auto profile = root / L"runtime_local" / L"user-data-2.0.0";
     for (size_t i = 0; i + 1 < args.size(); ++i) {
         if (args[i] == L"--data-dir") {
-            const auto current = installedVersions(root).current;
-            profile = current.empty() ? fs::path(args[++i]) : versions / current / args[++i];
+            const auto active = activeVersionDirectory(root, installedVersions(root));
+            profile = active.empty() ? fs::path(args[++i]) : active / args[++i];
         }
     }
     return profile;
+}
+
+bool activateStableSwap(const fs::path& root, InstalledVersions& state) {
+    const auto updates = root / updateFolder;
+    const auto receipt = readSmallFile(updates / preparedState);
+    const auto newline = receipt.find('\n');
+    if (newline == std::string::npos) return false;
+    const auto identifier = receipt.substr(0, newline);
+    const auto newVersion = std::string(versionFromDirectory(identifier));
+    if (newVersion.empty()) return false;
+    const auto stagedDir = root / versionsFolder / identifier;
+    if (!plainPath(stagedDir, true) || !plainPath(stagedDir / playerName, false)) return false;
+
+    const auto currentDir = activeVersionDirectory(root, state);
+    const auto stableDir = root / activeFolder;
+    const auto rollbackDir = root / rollbackFolder;
+    const auto failedRollback = root / L"rollback.old";
+
+    if (plainPath(failedRollback, true)) removeDirectoryTree(failedRollback);
+    const bool hadRollback = plainPath(rollbackDir, true);
+    if (hadRollback && !MoveFileExW(rollbackDir.c_str(), failedRollback.c_str(), MOVEFILE_WRITE_THROUGH))
+        return false;
+
+    bool movedCurrent = false;
+    if (!currentDir.empty() && plainPath(currentDir, true)) {
+        if (!MoveFileExW(currentDir.c_str(), rollbackDir.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            if (hadRollback) MoveFileExW(failedRollback.c_str(), rollbackDir.c_str(), MOVEFILE_WRITE_THROUGH);
+            return false;
+        }
+        movedCurrent = true;
+    }
+
+    if (!MoveFileExW(stagedDir.c_str(), stableDir.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        if (movedCurrent) MoveFileExW(rollbackDir.c_str(), currentDir.c_str(), MOVEFILE_WRITE_THROUGH);
+        if (hadRollback) MoveFileExW(failedRollback.c_str(), rollbackDir.c_str(), MOVEFILE_WRITE_THROUGH);
+        return false;
+    }
+
+    const InstalledVersions nextState{newVersion, std::string(versionFromDirectory(state.current))};
+    if (!setInstalledVersions(root, nextState)) {
+        MoveFileExW(stableDir.c_str(), stagedDir.c_str(), MOVEFILE_WRITE_THROUGH);
+        if (movedCurrent) MoveFileExW(rollbackDir.c_str(), currentDir.c_str(), MOVEFILE_WRITE_THROUGH);
+        if (hadRollback) MoveFileExW(failedRollback.c_str(), rollbackDir.c_str(), MOVEFILE_WRITE_THROUGH);
+        return false;
+    }
+    state = nextState;
+    DeleteFileW((updates / preparedState).c_str());
+    DeleteFileW((updates / L"pending.json").c_str());
+    if (plainPath(failedRollback, true)) removeDirectoryTree(failedRollback);
+    pruneStaleUpdateDirs(root, "", "");
+    replaceLauncherIfStaged(root);
+    writeSmallFile(updates / L"result.txt", "installed\n");
+    return true;
 }
 
 } // namespace
@@ -260,8 +313,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (length == 0 || length >= std::size(executable)) return 1;
     const auto root = fs::path(executable).parent_path();
     const auto versions = root / versionsFolder;
+    // Clean up previous self-updated launcher backup if present.
+    if (plainPath(root / oldLauncherName, false)) DeleteFileW((root / oldLauncherName).c_str());
     if (packageFlavor(root).empty() || !plainPath(root / versionState, false))
-        return showError(L"便携包文件不完整，请重新解压。\nExtract the complete Veyra portable ZIP.");
+        return showError(L"Extract the complete Veyra portable ZIP.");
 
     int count = 0;
     auto* wide = CommandLineToArgvW(GetCommandLineW(), &count);
@@ -272,7 +327,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
     const bool manualRollback = initialArgs.size() == 1 && initialArgs.front() == L"--rollback";
     if (manualRollback) initialArgs.clear();
-    const auto profile = resolveProfile(root, versions, initialArgs);
+    const auto profile = resolveProfile(root, initialArgs);
 
     Handle lock{openRunLock(root)};
     DWORD lockError = lock.value == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
@@ -295,11 +350,11 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         if (lockError == ERROR_SHARING_VIOLATION && instance::reportStalledOwnerFromStamp(profile, logs, instanceNotice)) return 0;
     }
     if (lockError == ERROR_SHARING_VIOLATION)
-        return showError(L"这份 Veyra 正在运行或更新。\nThis copy of Veyra is running or updating.");
+        return showError(L"This copy of Veyra is running or updating.");
     if (lockError != ERROR_SUCCESS) {
-        const auto current = installedVersions(root).current;
+        const auto active = activeVersionDirectory(root, installedVersions(root));
         const auto path = root / L".veyra-running.lock";
-        const auto program = current.empty() ? path : versions / current / playerName;
+        const auto program = active.empty() ? path : active / playerName;
         const Failure failure{FailureKind::Lock, lockError, path};
         const auto diagnostic = recordFailure(root, program, failure, false);
         showFailure(program, failure, diagnostic);
@@ -307,9 +362,33 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     }
 
     auto state = installedVersions(root);
-    if (state.current.empty()) return showError(L"便携包版本记录损坏。\nInvalid Veyra version record.");
+    if (state.current.empty()) return showError(L"Invalid Veyra version record.");
 
     auto rollback = [&] {
+        // Option A rollback: swap rollback\ back into stable app\.
+        const auto stableDir = root / activeFolder;
+        const auto rollbackDir = root / rollbackFolder;
+        if (!state.previous.empty() && plainPath(rollbackDir, true) && plainPath(rollbackDir / playerName, false)) {
+            const auto failedDir = root / L"app.failed";
+            if (plainPath(failedDir, true)) removeDirectoryTree(failedDir);
+            const bool hadStable = plainPath(stableDir, true);
+            if (!hadStable || MoveFileExW(stableDir.c_str(), failedDir.c_str(), MOVEFILE_WRITE_THROUGH)) {
+                if (MoveFileExW(rollbackDir.c_str(), stableDir.c_str(), MOVEFILE_WRITE_THROUGH)) {
+                    const InstalledVersions fallback{state.previous, {}};
+                    if (setInstalledVersions(root, fallback)) {
+                        state = fallback;
+                        if (plainPath(failedDir, true)) removeDirectoryTree(failedDir);
+                        const auto updates = root / updateFolder;
+                        if (plainPath(updates, true)) writeSmallFile(updates / L"result.txt", "rolled-back\n");
+                        return true;
+                    }
+                    MoveFileExW(stableDir.c_str(), rollbackDir.c_str(), MOVEFILE_WRITE_THROUGH);
+                }
+                if (hadStable) MoveFileExW(failedDir.c_str(), stableDir.c_str(), MOVEFILE_WRITE_THROUGH);
+            }
+            return false;
+        }
+        // Legacy Layout v1 rollback: versions\<previous>.
         if (state.previous.empty() || !plainPath(versions, true) || !plainPath(versions / state.previous, true)
             || !plainPath(versions / state.previous / playerName, false)) return false;
         const InstalledVersions fallback{state.previous, {}};
@@ -320,16 +399,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         return true;
     };
     if (manualRollback && !rollback())
-        return showError(L"没有可恢复的版本。\nNo previous version is available.");
+        return showError(L"No previous version is available.");
 
     auto args = std::move(initialArgs);
     for (;;) {
         auto playerArgs = args;
         playerArgs.insert(playerArgs.begin(), L"--managed-portable");
-        const auto currentProfile = resolveProfile(root, versions, playerArgs);
+        const auto currentProfile = resolveProfile(root, playerArgs);
         instance::clearOwnerStamp(currentProfile);
         const auto started = GetTickCount64();
-        const auto program = versions / state.current / playerName;
+        const auto activeDir = activeVersionDirectory(root, state);
+        const auto program = activeDir / playerName;
         auto result = run(program, playerArgs);
         if (!result.failure && (result.exitCode == kInvalidImage || result.exitCode == kInvalidImageNotMz
                                 || result.exitCode == kDllNotFound)) {
@@ -354,11 +434,26 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         }
         if (result.exitCode == applyExitCode) {
             instance::clearOwnerStamp(currentProfile);
-            const auto worker = versions / state.current / workerName;
-            const auto applied = run(worker, {root.native()}, true);
-            if (applied.failure) recordFailure(root, worker, *applied.failure);
+            const auto worker = activeDir / workerName;
+            // Verify signature & prepared digest via worker, then release all handles
+            // inside app\ so Launcher.exe can perform the Option A atomic stable swap.
+            const bool stableLayout = plainPath(root / activeFolder, true);
+            const auto verified = run(worker, {L"--verify", root.native()}, true);
+            bool ok = !verified.failure && verified.exitCode == 0 && activateStableSwap(root, state);
+            if (!ok && !stableLayout) {
+                // Versioned layout only (no app\ yet; e.g. a worker without --verify): the
+                // legacy activation records versions\<id>, which is then also what runs.
+                const auto applied = run(worker, {root.native()}, true);
+                if (applied.failure) recordFailure(root, worker, *applied.failure);
+                ok = !applied.failure && applied.exitCode == 0;
+            }
             const auto updates = root / updateFolder;
-            if ((applied.failure || applied.exitCode != 0) && plainPath(updates, true)) {
+            if (!ok && stableLayout && plainPath(updates, true) && readSmallFile(updates / L"result.txt").empty())
+                // With app\ present a failed swap (a locked file, a failed verification) is an
+                // update failure: activateStableSwap restored the old layout, the old version
+                // keeps running, and no legacy activation records a version app\ does not hold.
+                writeSmallFile(updates / L"result.txt", "activate-failed\n");
+            if (!ok && plainPath(updates, true)) {
                 for (const auto* name : {L"pending.json", L"download.zip"})
                     if (plainPath(updates / name, false)) DeleteFileW((updates / name).c_str());
                 if (readSmallFile(updates / L"result.txt").empty())

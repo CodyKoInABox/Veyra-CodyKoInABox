@@ -3,12 +3,14 @@
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
+#include <libavutil/buffer.h>
 #include <libavutil/pixdesc.h>
 #include <libswscale/swscale.h>
 }
 
 #include <algorithm>
 #include <chrono>
+#include <climits>
 #include <cstring>
 #include <d3d12.h>
 #include <thread>
@@ -16,11 +18,15 @@ extern "C" {
 #include <format>
 
 #include "veyra/Log.h"
+#include "veyra/base/CpuThreadApply.h"
 #include "veyra/media/FFmpegVideoDecoder.h"
 #include "veyra/pipeline/CaptureUploadFrame.h"
 #include "veyra/pipeline/FramePacket.h"
 #include "veyra/pipeline/ColorMetadata.h"
 #include "veyra/source/CaptureColorOverride.h"
+#include "veyra/source/DecodePacketBuffer.h"
+
+static_assert(veyra::source::kDecodePacketPadding == AV_INPUT_BUFFER_PADDING_SIZE);
 
 namespace veyra::source {
 
@@ -71,9 +77,14 @@ struct CaptureCompressedDecoder::Impl {
     unsigned width = 0, height = 0;
     media::FFmpegVideoDecoder decoder;
     AVCodecParameters* parameters = nullptr;
+    // Kept across access units. Grown to the largest payload and reused once
+    // the decoder has released it. Freed in close().
+    AVPacket* packet = nullptr;
     SwsContext* sws = nullptr;
     bool nativeSoftwareExtent = false;
     bool stream = false;               // setStreamProfile(): PC / Xbox streaming
+    unsigned nominalFps = 60;
+    bool preferD3D11VA = false;        // setPreferD3D11VA(): H.264 also takes leased D3D11VA
     bool hardwareRequested = false;
     bool preferredD3D11 = false;
     bool hardware = false;
@@ -141,6 +152,7 @@ struct CaptureCompressedDecoder::Impl {
     void close()
     {
         if (sws) { sws_freeContext(sws); sws = nullptr; }
+        if (packet) av_packet_free(&packet);
         if (parameters) { avcodec_parameters_free(&parameters); parameters = nullptr; }
         decoder.close();
         codec = CaptureCodec::None;
@@ -174,12 +186,19 @@ struct CaptureCompressedDecoder::Impl {
     bool openSoftwareDecoder()
     {
         if (parameters == nullptr) return false;
-        // Streams get slice/tile threads; low delay keeps them inside one frame,
-        // so latency does not grow. Software stays a last resort: at 150 Mbps
-        // one frame still takes 25-45 ms here (bench 2026-10-01), so the stream
-        // sources prefer every hardware path above.
+        // Streams get slice/tile threads inside one frame (LOW_DELAY, no frame
+        // threading). MJPEG stays one thread per worker; extra workers are a
+        // separate pool in CaptureCardSource. Software stays a last resort:
+        // at 150 Mbps one frame still took 25-45 ms on the 2026-10-01 bench
+        // (not this CPU), so stream sources prefer every hardware path above.
+        const auto kind = codec == CaptureCodec::Mjpeg ? base::LiveCodec::Mjpeg
+            : codec == CaptureCodec::H264 ? base::LiveCodec::H264
+            : codec == CaptureCodec::Hevc ? base::LiveCodec::Hevc
+            : codec == CaptureCodec::Av1 ? base::LiveCodec::Av1
+            : base::LiveCodec::Other;
         const unsigned threads = stream && codec != CaptureCodec::Mjpeg
-            ? std::clamp(std::thread::hardware_concurrency() / 2u, 2u, 8u) : 1u;
+            ? base::liveDecodeThreads(base::currentCpuTopology(), kind, width, height, nominalFps)
+            : 1u;
         return decoder.openSoftware(parameters, 1, 10000000, threads, true);
     }
 
@@ -210,6 +229,9 @@ struct CaptureCompressedDecoder::Impl {
             target->format=AV_PIX_FMT_NV12;target->width=outputWidth;target->height=outputHeight;
             if(av_frame_get_buffer(target,32)<0){error="native-size stream output allocation failed";++failures;return false;}
         }
+        // Pick the upload slot at the moment of the write. A slot the GPU is
+        // still reading stays untouched; the converted NV12 is not copied again.
+        pipeline::selectCaptureUploadTarget(*target);
         if (planarToNv12(frame, target)) { copyFrameProperties(frame, target, true); return true; }
         // swscale cannot supply the analysis pixels of an upload-backed target.
         pipeline::useCaptureUploadCpuPlanes(*target);
@@ -276,7 +298,7 @@ bool CaptureCompressedDecoder::open(CaptureCodec codec, unsigned width, unsigned
     // decoder as the recorded fallback.
     if (codec != CaptureCodec::Mjpeg && device != nullptr && queue != nullptr) {
         p.hardwareRequested = true;
-        const bool retained = mode == HardwareMode::D3D11Retained && codec == CaptureCodec::H264;
+        const bool retained = (mode == HardwareMode::D3D11Retained || (p.stream && p.preferD3D11VA)) && codec == CaptureCodec::H264;
         p.preferredD3D11 = retained || (p.stream && codec == CaptureCodec::Hevc);
         bool opened = false;
         if (p.preferredD3D11) {
@@ -330,23 +352,51 @@ bool CaptureCompressedDecoder::decode(const uint8_t* data, size_t bytes, int64_t
     };
     for (int attempt = 0; attempt < 2; ++attempt) {
         if (!receiveOnly) {
-            AVPacket* packet = av_packet_alloc();
+            // The DirectShow buffer is already copied into the caller's vector,
+            // and that vector is recycled as soon as this call returns. The
+            // decoder may hold the bitstream through the following drain, so
+            // this copy stays. The buffer that holds it does not: one packet
+            // is kept and grown to the largest access unit.
+            if (bytes > static_cast<size_t>(INT_MAX)) {
+                p.error = "compressed payload does not fit in an AVPacket";
+                ++p.failures;
+                return false;
+            }
+            if (p.packet == nullptr) p.packet = av_packet_alloc();
+            AVPacket* packet = p.packet;
             if (packet == nullptr) {
                 p.error = "av_packet_alloc failed";
                 ++p.failures;
                 return false;
             }
-            if (av_new_packet(packet, int(bytes)) < 0) {
-                av_packet_free(&packet);
-                p.error = "av_new_packet failed";
-                ++p.failures;
-                return false;
+            const int payload = int(bytes);
+            const bool writable = packet->buf && av_buffer_is_writable(packet->buf);
+            const int capacity = packet->buf ? int(packet->buf->size) : 0;
+            if (!planDecodePacket(capacity, writable, payload).reuse) {
+                if (av_new_packet(packet, payload) < 0) {
+                    p.error = "av_new_packet failed";
+                    ++p.failures;
+                    return false;
+                }
+            } else {
+                av_packet_free_side_data(packet);
+                av_buffer_unref(&packet->opaque_ref);
+                packet->opaque = nullptr;
+                packet->data = packet->buf->data;
+                packet->size = payload;
+                std::memset(packet->data + payload, 0, AV_INPUT_BUFFER_PADDING_SIZE);
+                packet->pts = AV_NOPTS_VALUE;
+                packet->dts = AV_NOPTS_VALUE;
+                packet->duration = 0;
+                packet->pos = -1;
+                packet->flags = 0;
+                packet->stream_index = 0;
+                packet->time_base = AVRational{0, 1};
             }
             std::memcpy(packet->data, data, bytes);
             packet->pts = pts100ns;
             packet->dts = AV_NOPTS_VALUE; // capture PTS is not decode order for B frames
             const bool sent = p.decoder.sendPacket(packet);
-            av_packet_free(&packet);
             if (!sent) {
                 p.error = "decoder rejected the compressed payload";
                 ++p.failures;
@@ -437,6 +487,8 @@ double CaptureCompressedDecoder::decodeMsAverage() const { return p_->decodeMs; 
 double CaptureCompressedDecoder::convertMsAverage() const { return p_->convertMs; }
 void CaptureCompressedDecoder::close() { p_->close(); }
 void CaptureCompressedDecoder::setStreamProfile(bool enabled) { p_->stream = enabled; }
+void CaptureCompressedDecoder::setNominalFps(unsigned fps) { p_->nominalFps = fps == 0 ? 60u : fps; }
+void CaptureCompressedDecoder::setPreferD3D11VA(bool enabled) { p_->preferD3D11VA = enabled; }
 bool CaptureCompressedDecoder::hardwareSurface(pipeline::HardwareSurfaceInput& out) const
 {
     const auto& view = p_->decoder.hardwareSurface();

@@ -165,9 +165,17 @@ Get-ChildItem -LiteralPath $buildPath -File | Where-Object {
 foreach ($name in $requiredExecutables) {
   Copy-Item -LiteralPath $buildExecutables[$name] -Destination (Join-Path $appPath $name) -Force
 }
-foreach ($dll in 'avcodec-63.dll','avformat-63.dll','avutil-61.dll','dav1d.dll','swresample-7.dll','swscale-10.dll','msvcp140.dll','vcruntime140.dll','vcruntime140_1.dll') {
+foreach ($dll in 'avcodec-63.dll','avformat-63.dll','avutil-61.dll','dav1d.dll','swresample-7.dll','swscale-10.dll','msvcp140.dll','msvcp140_1.dll','vcruntime140.dll','vcruntime140_1.dll') {
   $target = Join-Path $appPath $dll
   $source = Join-Path $releasePath $dll
+  if (-not (Test-Path -LiteralPath $source -PathType Leaf) -and $dll -eq 'msvcp140_1.dll') {
+    $vcRedist = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Redist\MSVC'
+    if (Test-Path -LiteralPath $vcRedist -PathType Container) {
+      $crtDir = Get-ChildItem -LiteralPath $vcRedist -Directory | Where-Object { $_.Name -match '^\d+\.\d+\.\d+$' } |
+        Sort-Object { [version]$_.Name } | Select-Object -Last 1
+      if ($crtDir) { $source = Join-Path $crtDir.FullName 'x64\Microsoft.VC143.CRT\msvcp140_1.dll' }
+    }
+  }
   if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { throw "release dependency is missing: $source" }
   if (-not (Test-Path -LiteralPath $target)) { Copy-Item -LiteralPath $source -Destination $target }
 }
@@ -196,11 +204,11 @@ Invoke-Robocopy $qmlTestSource (Join-Path $appPath 'qml-tests')
  foreach ($name in @('veyra_qml_ui.exe', 'veyra_qml_easing_tests.exe', 'veyra_qml_quick_tests.exe')) {
   # QtTest is imported by the test sources, not by the application QML.
   $scanSource = if ($name -eq 'veyra_qml_quick_tests.exe') { $qmlTestSource } else { $qmlSource }
-  & $windeployqt '--release' '--no-translations' '--qmldir' $scanSource '--qmlimport' $qmlSource '--dir' $appPath (Join-Path $appPath $name) | Out-Null
+  & $windeployqt '--release' '--no-translations' '--no-system-d3d-compiler' '--no-system-dxc-compiler' '--qmldir' $scanSource '--qmlimport' $qmlSource '--dir' $appPath (Join-Path $appPath $name) | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "windeployqt failed for $name with exit $LASTEXITCODE" }
 }
  } finally { $env:TEMP = $previousTemp; $env:TMP = $previousTmp; $env:PATH = $previousPath }
- foreach ($forbidden in @('dxcompiler.dll', 'dxil.dll')) {
+ foreach ($forbidden in @('dxcompiler.dll', 'dxil.dll', 'd3dcompiler_47.dll')) {
   if (Test-Path -LiteralPath (Join-Path $appPath $forbidden)) {
     throw "forbidden third-party/compiler DLL deployed into stage: $forbidden"
   }

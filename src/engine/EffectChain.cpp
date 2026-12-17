@@ -5,21 +5,22 @@
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <optional>
 
 namespace veyra::engine {
 namespace {
 constexpr std::array<EffectInfo, effectTypeCount> kCatalog{{
-    {EffectType::Color, effectTypeName(EffectType::Color), "调色", kMaxColorInstances, true, false, false, false, false},
-    {EffectType::SuperResolution, effectTypeName(EffectType::SuperResolution), "超分辨率", 1, false, false, false, true, false},
-    {EffectType::NrEnhance, effectTypeName(EffectType::NrEnhance), "NR 画面增强", kMaxNrInstances, true, false, false, false, true},
-    {EffectType::Protection, effectTypeName(EffectType::Protection), "NR 保护区域", 1, false, false, false, false, false},
+    {EffectType::Color, effectTypeName(EffectType::Color), "Color", kMaxColorInstances, true, false, false, false, false},
+    {EffectType::SuperResolution, effectTypeName(EffectType::SuperResolution), "Super resolution", 1, false, false, false, true, false},
+    {EffectType::NrEnhance, effectTypeName(EffectType::NrEnhance), "NR enhancement", kMaxNrInstances, true, false, false, false, true},
+    {EffectType::Protection, effectTypeName(EffectType::Protection), "NR protected areas", 1, false, false, false, false, false},
     {EffectType::VideoHdr, effectTypeName(EffectType::VideoHdr), "RTX Video HDR", 1, false, false, true, false, false},
-    {EffectType::FrameGeneration, effectTypeName(EffectType::FrameGeneration), "补帧", 1, false, true, false, false, false},
-    {EffectType::AntiAliasing, effectTypeName(EffectType::AntiAliasing), "抗锯齿", kMaxAntiAliasInstances, true, false, false, false, false, false},
-    {EffectType::Beauty, effectTypeName(EffectType::Beauty), "美颜", kMaxBeautyInstances, true, false, false, false, false, false},
-    {EffectType::NrStabilizer, effectTypeName(EffectType::NrStabilizer), "NR 输出稳定器", 1, false, false, false, false, false},
-    {EffectType::Exclusion, effectTypeName(EffectType::Exclusion), "全效果剔除", 1, false, false, true, false, false, true},
-    {EffectType::VideoDenoise, effectTypeName(EffectType::VideoDenoise), "视频降噪"},
+    {EffectType::FrameGeneration, effectTypeName(EffectType::FrameGeneration), "Frame Gen", 1, false, true, false, false, false},
+    {EffectType::AntiAliasing, effectTypeName(EffectType::AntiAliasing), "Anti-aliasing", kMaxAntiAliasInstances, true, false, false, false, false, false},
+    {EffectType::Beauty, effectTypeName(EffectType::Beauty), "Beauty", kMaxBeautyInstances, true, false, false, false, false, false},
+    {EffectType::NrStabilizer, effectTypeName(EffectType::NrStabilizer), "NR output stabilizer", 1, false, false, false, false, false},
+    {EffectType::Exclusion, effectTypeName(EffectType::Exclusion), "Exclude all effects", 1, false, false, true, false, false, true},
+    {EffectType::VideoDenoise, effectTypeName(EffectType::VideoDenoise), "Video denoise"},
 }};
 } // namespace
 
@@ -37,7 +38,7 @@ int NodeGraphLayout::indexOf(const EffectChain& chain, uint32_t id) const {
 }
 
 ChainValidation NodeGraphLayout::initialize(const EffectChain& chain) {
-    if (chain.mode != ChainMode::Node) return {false, "只有节点模式使用编辑连接"};
+    if (chain.mode != ChainMode::Node) return {false, "Only node mode uses edit connections"};
     if (auto v = validateChain(chain); !v.accepted) return v;
     NodeGraphLayout candidate;
     for (uint32_t i = 0; i < chain.nodeCount; ++i) {
@@ -52,26 +53,26 @@ ChainValidation NodeGraphLayout::initialize(const EffectChain& chain) {
 
 ChainValidation NodeGraphLayout::validate(const EffectChain& chain) const {
     if (chain.mode != ChainMode::Node || chain.nodeCount > kMaxChainNodes)
-        return {false, "节点编辑文档类型或容量无效"};
-    if (nextId < 2) return {false, "节点标识计数器无效"};
+        return {false, "Invalid node editor document type or capacity"};
+    if (nextId < 2) return {false, "Invalid node ID counter"};
     std::array<uint32_t, effectTypeCount> counts{};
     for (uint32_t i = 0; i < chain.nodeCount; ++i) {
         const auto& n = chain.nodes[i];
-        if (ids[i] < 2 || ids[i] >= nextId) return {false, "节点标识无效"};
+        if (ids[i] < 2 || ids[i] >= nextId) return {false, "Invalid node ID"};
         for (uint32_t j = 0; j < i; ++j)
-            if (ids[i] == ids[j]) return {false, "节点标识重复"};
+            if (ids[i] == ids[j]) return {false, "Duplicate node ID"};
         if (size_t(n.type) >= effectTypeCount)
-            return {false, "节点模式不支持该效果类型"};
+            return {false, "Node mode does not support this effect type"};
         if (++counts[size_t(n.type)] > effectInfo(n.type).maxInstances)
-            return {false, "已存在节点（含未连接节点）超过数量上限"};
+            return {false, "Existing nodes (including unconnected ones) exceed the limit"};
         if (!std::isfinite(n.viewX) || !std::isfinite(n.viewY) ||
             std::abs(n.viewX) > 1000000 || std::abs(n.viewY) > 1000000)
-            return {false, "节点坐标无效"};
+            return {false, "Invalid node coordinates"};
         if (n.type == EffectType::NrEnhance && !pipeline::validNrSizePolicy(n.nr.sizePolicy))
-            return {false, "NR 内部处理分辨率非法"};
+            return {false, "Invalid NR internal resolution"};
     }
     const auto validTarget = [&](uint32_t id) { return id <= Output || indexOf(chain, id) >= 0; };
-    if (!validTarget(inputNext)) return {false, "输入节点连接目标不存在"};
+    if (!validTarget(inputNext)) return {false, "The input node's link target does not exist"};
     std::array<uint32_t, kMaxChainNodes> incoming{};
     uint32_t outputIncoming = 0;
     const auto admit = [&](uint32_t target) {
@@ -79,16 +80,16 @@ ChainValidation NodeGraphLayout::validate(const EffectChain& chain) const {
         if (target == Output) return ++outputIncoming <= 1;
         return ++incoming[size_t(indexOf(chain, target))] <= 1;
     };
-    if (!admit(inputNext)) return {false, "输出只允许一个输入"};
+    if (!admit(inputNext)) return {false, "The output takes only one input"};
     for (uint32_t i = 0; i < chain.nodeCount; ++i) {
-        if (!validTarget(next[i])) return {false, "节点连接目标不存在"};
-        if (!admit(next[i])) return {false, "节点只允许一个输入，不支持合流"};
+        if (!validTarget(next[i])) return {false, "The node link target does not exist"};
+        if (!admit(next[i])) return {false, "A node takes only one input; merging is not supported"};
     }
     // Include detached components. Traversal is bounded even for corrupt files.
     for (uint32_t i = 0; i < chain.nodeCount; ++i) {
         uint32_t id = ids[i], visits = 0;
         while (id > Output) {
-            if (++visits > chain.nodeCount) return {false, "节点连接不能形成环"};
+            if (++visits > chain.nodeCount) return {false, "Node links cannot form a loop"};
             id = next[size_t(indexOf(chain, id))];
         }
     }
@@ -107,11 +108,11 @@ ChainValidation NodeGraphLayout::project(const EffectChain& chain, EffectChain& 
         candidate->nodes[candidate->nodeCount++] = chain.nodes[i];
         id = next[i];
     }
-    if (id != Output) return {false, "输入至输出尚未连接完整，保留上个运行链"};
+    if (id != Output) return {false, "The path from input to output is not fully connected; the previous running chain is kept"};
     if (auto v = validateChain(*candidate); !v.accepted) return v;
     for (uint32_t i = 0; i + 1 < candidate->nodeCount; ++i)
         if (candidate->nodes[i].type == EffectType::FrameGeneration)
-            return {false, "补帧节点固定在输出前，禁用时也不能移到链路中间"};
+            return {false, "The frame generation node is fixed before the output and cannot move into the middle of the chain even when disabled"};
     output = *candidate;
     return {};
 }
@@ -120,7 +121,7 @@ ChainValidation NodeGraphLayout::connect(const EffectChain& chain, uint32_t from
     if (auto v = validate(chain); !v.accepted) return v;
     const int index = indexOf(chain, from);
     if (from == Output || (from != Input && index < 0) || to == Input ||
-        (to != Output && indexOf(chain, to) < 0)) return {false, "连接端点无效"};
+        (to != Output && indexOf(chain, to) < 0)) return {false, "Invalid connection endpoint"};
     auto candidate = *this;
     if (from == Input) candidate.inputNext = to;
     else candidate.next[size_t(index)] = to;
@@ -133,7 +134,7 @@ ChainValidation NodeGraphLayout::disconnect(const EffectChain& chain, uint32_t f
     if (auto v = validate(chain); !v.accepted) return v;
     if (from == Input) { inputNext = Input; return {}; }
     const int index = indexOf(chain, from);
-    if (index < 0) return {false, "固定输出或不存在节点不能断开"};
+    if (index < 0) return {false, "The fixed output or a missing node cannot be disconnected"};
     next[size_t(index)] = Input;
     return {};
 }
@@ -141,11 +142,11 @@ ChainValidation NodeGraphLayout::disconnect(const EffectChain& chain, uint32_t f
 ChainValidation NodeGraphLayout::duplicate(EffectChain& chain, uint32_t id, uint32_t& createdId) {
     if (auto v = validate(chain); !v.accepted) return v;
     const int index = indexOf(chain, id);
-    if (index < 0) return {false, "固定节点不能复制"};
+    if (index < 0) return {false, "Fixed nodes cannot be copied"};
     const auto type = chain.nodes[size_t(index)].type;
     if (effectInfo(type).maxInstances <= 1 || chain.countOf(type) >= effectInfo(type).maxInstances ||
-        chain.nodeCount == kMaxChainNodes) return {false, "单例节点或数量已达上限，不能复制"};
-    if (nextId == std::numeric_limits<uint32_t>::max()) return {false, "节点标识已耗尽"};
+        chain.nodeCount == kMaxChainNodes) return {false, "Single-instance node, or the limit has been reached; cannot copy"};
+    if (nextId == std::numeric_limits<uint32_t>::max()) return {false, "Node IDs exhausted"};
     auto candidate = std::make_unique<EffectChain>(chain);
     auto layout = *this;
     auto& copy = candidate->nodes[candidate->nodeCount];
@@ -160,7 +161,7 @@ ChainValidation NodeGraphLayout::duplicate(EffectChain& chain, uint32_t id, uint
                 std::abs(chain.nodes[i].viewY - copy.viewY) < 300) placed = false;
         if (placed) break;
     }
-    if (!placed) return {false, "副本附近没有可用位置"};
+    if (!placed) return {false, "No free spot near the copy"};
     const uint32_t newId = layout.nextId++;
     layout.ids[candidate->nodeCount] = newId;
     layout.next[candidate->nodeCount++] = Input; // detached, with enabled state preserved
@@ -172,7 +173,7 @@ ChainValidation NodeGraphLayout::duplicate(EffectChain& chain, uint32_t id, uint
 ChainValidation NodeGraphLayout::remove(EffectChain& chain, uint32_t id) {
     if (auto v = validate(chain); !v.accepted) return v;
     const int index = indexOf(chain, id);
-    if (index < 0) return {false, "固定节点或不存在节点不能删除"};
+    if (index < 0) return {false, "Fixed or missing nodes cannot be deleted"};
     auto candidate = std::make_unique<EffectChain>(chain);
     auto layout = *this;
     const uint32_t successor = layout.next[size_t(index)];
@@ -223,10 +224,10 @@ ChainValidation NodeGraphLayout::insertAfter(const EffectChain& chain, uint32_t 
     if (auto v = validate(chain); !v.accepted) return v;
     const int index = indexOf(chain, id), anchor = indexOf(chain, after);
     if (index < 0 || id == after || after == Output || (after != Input && anchor < 0))
-        return {false, "插入端点无效"};
+        return {false, "Invalid insertion point"};
     if (chain.nodes[size_t(index)].type == EffectType::FrameGeneration ||
         (anchor >= 0 && chain.nodes[size_t(anchor)].type == EffectType::FrameGeneration))
-        return {false, "补帧固定末位，不能在其后插入"};
+        return {false, "Frame generation is fixed at the end; nothing can be inserted after it"};
     auto candidate = *this;
     const uint32_t oldNext = candidate.next[size_t(index)];
     if (candidate.inputNext == id) candidate.inputNext = oldNext;
@@ -263,40 +264,44 @@ uint32_t removeLegacyNodeProtection(EffectChain& chain, int* selectedNr, int* se
 }
 
 ChainValidation validateChain(const EffectChain& chain) {
-    if (chain.nodeCount > kMaxChainNodes || chain.overflow) return {false, "链路节点过多"};
+    if (chain.nodeCount > kMaxChainNodes || chain.overflow) return {false, "Too many nodes in the chain"};
     std::array<uint32_t, effectTypeCount> seen{};
     uint32_t lastEnabled = kMaxChainNodes; // index of the last enabled node
     for (uint32_t i = 0; i < chain.nodeCount; ++i) {
         const auto& node = chain.nodes[i];
         const auto index = size_t(node.type);
-        if (index >= effectTypeCount) return {false, "未知效果类型"};
+        if (index >= effectTypeCount) return {false, "Unknown effect type"};
         if(node.type==EffectType::NrEnhance&&!pipeline::validNrSizePolicy(node.nr.sizePolicy))
-            return {false, "NR 内部处理分辨率非法"};
+            return {false, "Invalid NR internal resolution"};
+        if(node.type==EffectType::NrEnhance&&!node.nr.residual.fineTune.valid())
+            return {false, "NR picture fine-tuning settings are out of range"};
+        if(node.type==EffectType::NrEnhance&&!validNrStack(node.nr.stackStrength,node.nr.stackLimit,node.nr.stackDetail))
+            return {false, "NR residual layer settings are out of range"};
         if((node.type==EffectType::Protection||node.type==EffectType::Exclusion||node.type==EffectType::FrameGeneration)
             &&!node.protection.validate().empty())
-            return {false,"保护区域参数无效"};
+            return {false,"Invalid protection region parameters."};
         if(node.type==EffectType::NrStabilizer&&(!std::isfinite(node.holdStrength)||node.holdStrength<0||node.holdStrength>1||
            !std::isfinite(node.holdTolerance)||node.holdTolerance<0||node.holdTolerance>1))
-            return {false,"稳定器参数超出范围"};
+            return {false,"Stabilizer parameters are out of range."};
         if(node.type==EffectType::VideoDenoise&&!node.videoDenoise.valid())
-            return {false, "降噪强度超出范围"};
+            return {false, "Denoise strength is out of range"};
         if(node.type==EffectType::Beauty&&!node.beauty.validate().empty())
-            return {false, "美颜参数超出范围"};
+            return {false, "Beauty settings out of range"};
         ++seen[index];
         if (node.enabled) lastEnabled = i;
     }
     for (uint32_t t = 0; t < effectTypeCount; ++t) {
         const auto& info = kCatalog[t];
-        if (seen[t] > info.maxInstances) return {false, "该效果数量超出上限"};
+        if (seen[t] > info.maxInstances) return {false, "Too many of this effect"};
     }
-    if (!chain.beautyDetection.validate().empty()) return {false, "美颜人脸识别设置超出范围"};
+    if (!chain.beautyDetection.validate().empty()) return {false, "Beauty face detection settings out of range"};
     // Frame generation always runs on the chain's final output: the present
     // sink owns the swapchain and the OSD/subtitles are composited after it.
     // The UI refuses to move it, and this is the engine-side guard.
     for (uint32_t i = 0; i < chain.nodeCount; ++i) {
         if (chain.nodes[i].type == EffectType::FrameGeneration && chain.nodes[i].enabled &&
             i != lastEnabled) {
-            return {false, "补帧只能放在链路最后"};
+            return {false, "Frame generation can only be at the end of the chain"};
         }
     }
     // Video HDR turns an SDR frame into an HDR one, and the stages after it
@@ -311,11 +316,11 @@ ChainValidation validateChain(const EffectChain& chain) {
             if (chain.nodes[i].type == EffectType::FrameGeneration) fgIndex = int32_t(i);
         }
         if (hdrIndex >= 0) {
-            if (fgIndex >= 0 && hdrIndex > fgIndex) return {false, "RTX Video HDR 只能放在补帧前面"};
+            if (fgIndex >= 0 && hdrIndex > fgIndex) return {false, "RTX Video HDR can only go before frame generation"};
             for (uint32_t j = uint32_t(hdrIndex) + 1; j < chain.nodeCount; ++j) {
                 if (!chain.nodes[j].enabled) continue;
                 if (chain.nodes[j].type != EffectType::FrameGeneration && chain.nodes[j].type != EffectType::Exclusion)
-                    return {false, "RTX Video HDR 之后只能接全效果剔除与补帧"};
+                    return {false, "Only effect exclusion and frame generation may follow RTX Video HDR."};
             }
         }
     }
@@ -325,18 +330,22 @@ ChainValidation validateChain(const EffectChain& chain) {
         for(uint32_t j=i+1;j<chain.nodeCount;++j){
             if(!chain.nodes[j].enabled)continue;
             if(node.type==EffectType::Exclusion&&chain.nodes[j].type!=EffectType::FrameGeneration)
-                return {false,"全效果剔除必须位于其他画质效果之后、补帧之前"};
+                return {false,"Place effect exclusion after image effects and before frame generation."};
             if(node.type==EffectType::NrStabilizer&&
                (chain.nodes[j].type==EffectType::NrEnhance||chain.nodes[j].type==EffectType::Protection))
-                return {false,"NR 稳定器必须位于最后一层 NR 与 NR 保护区域之后"};
+                return {false,"Place the NR stabilizer after the final NR layer and NR protection."};
         }
     }
     const ChainNrParams* firstNr=nullptr;
     for(uint32_t i=0;i<chain.nodeCount;++i){
         const auto& node=chain.nodes[i];
         if(node.type!=EffectType::NrEnhance||!node.enabled)continue;
+        if(node.nr.residualStack){
+            if(!firstNr)return {false,"An active NR inference layer is required before the residual layer"};
+            continue;
+        }
         if(firstNr&&(node.nr.runtime!=firstNr->runtime||node.nr.lowLatencyPairing!=firstNr->lowLatencyPairing))
-            return {false, "启用的 NR 层必须使用同一运行时和 NR/SR 顺序"};
+            return {false, "Enabled NR layers must use the same runtime and NR/SR order"};
         firstNr=&node.nr;
     }
     return {};
@@ -386,6 +395,10 @@ EffectChain toChain(const EnhancementSettings& settings) {
         nr.nr.antiFlicker = layer.antiFlicker;
         nr.nr.lowLatencyPairing = layer.lowLatencyPairing;
         nr.nr.sizePolicy = layer.sizePolicy;
+        nr.nr.residualStack = layer.residualStack;
+        nr.nr.stackStrength = layer.stackStrength;
+        nr.nr.stackLimit = layer.stackLimit;
+        nr.nr.stackDetail = layer.stackDetail;
     }
     append(EffectType::Protection, settings.protection.enabled).protection = settings.protection;
     if(settings.nrHoldStrength>0){
@@ -419,7 +432,7 @@ ChainValidation restoreRuntimeOrder(const EnhancementSettings& settings, const C
     if (order.nodeCount > kMaxChainNodes || settings.nrLayerCount > kMaxNrInstances ||
         settings.additionalColorCount >= kMaxColorInstances || settings.additionalAntiAliasCount >= kMaxAntiAliasInstances ||
         settings.additionalBeautyCount >= kMaxBeautyInstances)
-        return {false, "运行节点顺序或实例数量无效"};
+        return {false, "Invalid running node order or instance count"};
     const auto source = toChain(settings);
     EffectChain restored;
     restored.mode = ChainMode::Node;
@@ -434,7 +447,7 @@ ChainValidation restoreRuntimeOrder(const EnhancementSettings& settings, const C
     bool untouchedAa = !settings.antiAlias.configured() && !settings.additionalAntiAliasCount;
     bool untouchedBeauty = !settings.beauty.configured() && !settings.additionalBeautyCount;
     for (uint32_t i = 0; i < order.nodeCount; ++i) {
-        if (uint32_t(order.types[i]) >= effectTypeCount) return {false, "运行节点类型无效"};
+        if (uint32_t(order.types[i]) >= effectTypeCount) return {false, "Invalid running node type"};
         uint32_t index = 0;
         while (index < source.nodeCount && (used[index] || source.nodes[index].type != order.types[i])) ++index;
         if (index == source.nodeCount) {
@@ -446,7 +459,7 @@ ChainValidation restoreRuntimeOrder(const EnhancementSettings& settings, const C
             }
             bool& untouched = order.types[i] == EffectType::AntiAliasing ? untouchedAa : untouchedBeauty;
             if ((order.types[i] != EffectType::AntiAliasing && order.types[i] != EffectType::Beauty) || !untouched)
-                return {false, "运行节点顺序与实例参数数量不匹配"};
+                return {false, "Running node order does not match the number of instance settings"};
             untouched = false;
             restored.nodes[i] = ChainNode{};
             restored.nodes[i].type = order.types[i];
@@ -463,7 +476,7 @@ ChainValidation restoreRuntimeOrder(const EnhancementSettings& settings, const C
             (node.type == EffectType::Color && settings.additionalColorCount) ||
             (node.type == EffectType::AntiAliasing && settings.additionalAntiAliasCount) ||
             (node.type == EffectType::Beauty && settings.additionalBeautyCount))
-            return {false, "运行节点顺序遗漏实例参数"};
+            return {false, "Running node order is missing instance settings"};
     }
     const auto valid = validateChain(restored);
     if (!valid.accepted) return valid;
@@ -526,8 +539,9 @@ void fromChain(const EffectChain& chain, EnhancementSettings& settings) {
             if(settings.nrLayerCount>=kMaxNrInstances)break;
             settings.nrLayers[settings.nrLayerCount]={node.nr.model,node.nr.residual,
                 node.nr.runtime,node.nr.temporal,node.nr.lowLatencyPairing,node.enabled,
-                node.nr.antiFlicker,node.nr.sizePolicy};
-            if (settings.nrLayerCount==0||(!settings.nr&&node.enabled)) {
+                node.nr.antiFlicker,node.nr.sizePolicy,node.nr.residualStack,
+                node.nr.stackStrength,node.nr.stackLimit,node.nr.stackDetail};
+            if (!node.nr.residualStack&&(settings.nrLayerCount==0||(!settings.nr&&node.enabled))) {
                 settings.model = node.nr.model;
                 settings.residual = node.nr.residual;
                 settings.nrRuntime = node.nr.runtime;
@@ -536,7 +550,7 @@ void fromChain(const EffectChain& chain, EnhancementSettings& settings) {
                 settings.lowLatency = node.nr.lowLatencyPairing;
                 settings.nrPolicy = node.nr.sizePolicy;
             }
-            settings.nr = settings.nr || node.enabled;
+            settings.nr = settings.nr || (node.enabled&&!node.nr.residualStack);
             ++settings.nrLayerCount;
             break;
         case EffectType::Protection:
@@ -592,18 +606,18 @@ void fromChain(const EffectChain& chain, EnhancementSettings& settings) {
             break;
         }
     }
-    if(settings.nrLayerCount<=1){settings.nrLayers={};settings.nrLayerCount=0;}
+    if(settings.nrLayerCount<=1&&!settings.nrLayers[0].residualStack){settings.nrLayers={};settings.nrLayerCount=0;}
 }
 
 ChainValidation compileChainExecutionPlan(const EffectChain& chain, const ChainExecutionRequest& request,
                                          ChainExecutionPlan& result) {
-    if (chain.mode != ChainMode::List && chain.mode != ChainMode::Node) return {false, "未知链路模式"};
+    if (chain.mode != ChainMode::List && chain.mode != ChainMode::Node) return {false, "Unknown chain mode"};
     const auto validation = validateChain(chain);
     if (!validation.accepted) return validation;
     if (!request.source.valid() || !pipeline::validSrTarget(request.srTarget) ||
         !pipeline::validSrPrescale(request.srPrescale) || !pipeline::validSrOutput(request.srOutput) ||
         !pipeline::validSrTarget(request.dualSrTarget))
-        return {false, "执行计划尺寸或超分目标非法"};
+        return {false, "Invalid execution plan size or super resolution target"};
 
     // Retain storage ordinals even when an earlier instance is disabled. This
     // is how the existing settings arrays address parameters; GPU resources
@@ -615,27 +629,34 @@ ChainValidation compileChainExecutionPlan(const EffectChain& chain, const ChainE
     for (uint32_t i = 0; i < chain.nodeCount; ++i) {
         const auto& node = chain.nodes[i];
         parameterIndices[i] = parameters[size_t(node.type)]++;
-        if (node.enabled && node.type == EffectType::NrEnhance) nrFirst = node.nr.lowLatencyPairing;
+        if (node.enabled && node.type == EffectType::NrEnhance&&!node.nr.residualStack) nrFirst = node.nr.lowLatencyPairing;
     }
     nrFirst = nrFirst && !request.stillImage && !request.exportJob;
     // SR processing is its evaluated size; a supersample shrink makes the step
     // output smaller than that.
     const auto resolved = pipeline::ResolutionPlan::make(request.source,true,pipeline::NrSizePolicy::Native,true,0,
-        request.srTarget,false,0,request.srPrescale,request.srOutput,request.dualSrEnabled,request.dualSrTarget);
+        request.srTarget,false,0,request.srPrescale,request.srOutput,request.dualSrEnabled,request.dualSrTarget,{},request.srSizing);
     const pipeline::SrStageExtents srStage{resolved.srInput,resolved.srOutput,resolved.base};
     ChainExecutionPlan plan;
     auto cursor = request.source;
+    std::optional<uint32_t> nrStackBase;
     const auto append = [&](uint32_t index) {
         const auto& node = chain.nodes[index];
         if (!node.enabled) return;
-        if (node.type == EffectType::SuperResolution && !srStage.enlarges() && cursor == srStage.output && !request.smartSr) return;
+        if (node.type == EffectType::SuperResolution && !srStage.enlarges() && cursor == srStage.output &&
+            !request.smartSr && request.srSizing == pipeline::SrSizing::ScaleToTarget) return;
         ChainExecutionStep step;
         step.type = node.type; step.nodeIndex = index;
         step.parameterIndex = parameterIndices[index];
         step.resourceIndex = plan.resourceCounts[size_t(node.type)]++;
         step.input = step.processing = step.output = cursor;
         if (node.type == EffectType::SuperResolution) { step.processing = srStage.evaluated; step.output = srStage.output; }
-        if (node.type == EffectType::NrEnhance) {
+        if (node.type != EffectType::NrEnhance) {
+            nrStackBase.reset();
+        } else if (node.nr.residualStack) {
+            step.nrStackBase=nrStackBase.value_or(step.resourceIndex);
+        } else {
+            if(!nrStackBase)nrStackBase=step.resourceIndex;
             step.processing = request.exportJob&&!request.stillImage?
                 exportNrProcessingExtent(cursor,node.nr.runtime,node.nr.sizePolicy):
                 pipeline::ResolutionPlan::make(cursor, false, node.nr.sizePolicy,
@@ -665,9 +686,13 @@ ChainValidation compileChainExecutionPlan(const EffectChain& chain, const ChainE
                 EffectType::Beauty, EffectType::AntiAliasing, EffectType::VideoHdr, EffectType::Exclusion, EffectType::FrameGeneration}
             : std::array{EffectType::VideoDenoise, EffectType::Color, EffectType::AntiAliasing, EffectType::SuperResolution, EffectType::NrEnhance,
                 EffectType::Protection, EffectType::NrStabilizer, EffectType::Beauty, EffectType::VideoHdr, EffectType::Exclusion, EffectType::FrameGeneration};
-        for (const auto type : order)
+        for (const auto type : order) {
             for (uint32_t i = 0; i < chain.nodeCount; ++i)
-                if (chain.nodes[i].type == type) append(i);
+                if (chain.nodes[i].type == type && !(type == EffectType::Color && chain.nodes[i].color.afterNr)) append(i);
+            if (type == EffectType::NrStabilizer)
+                for (uint32_t i = 0; i < chain.nodeCount; ++i)
+                    if (chain.nodes[i].type == EffectType::Color && chain.nodes[i].color.afterNr) append(i);
+        }
     }
     plan.output = cursor;
     result = plan;
@@ -677,16 +702,23 @@ ChainValidation compileChainExecutionPlan(const EffectChain& chain, const ChainE
 ChainGlobalSettings ChainGlobalSettings::capture(const EnhancementSettings& s) {
     ChainGlobalSettings c;
     c.srTarget = s.srTarget; c.videoSrQuality = s.videoSrQuality; c.dlssSrModel = s.dlssSrModel;
-    c.fsrSrSharpness=s.fsrSrSharpness;
+    c.fsrSrVersion = s.fsrSrVersion;
+    c.fsrSrSharpness=s.fsrSrSharpness;c.vsrStrength=s.vsrStrength;c.nisSharpness=s.nisSharpness;
     c.srPrescale = s.srPrescale; c.srOutput = s.srOutput;
     c.smartSr = s.smartSr;
     c.dualSrEnabled=s.dualSrEnabled;c.dualSrTarget=s.dualSrTarget;c.dualSrQuality=s.dualSrQuality;
     c.fgBackend = s.frameGenerationBackend; c.flow = s.flow;
     c.vfgQuality=s.vfgQuality;
+    c.vfgFlowResolution=s.vfgFlowResolution;
+    c.vfgHighFlowResolution=s.vfgHighFlowResolution;
+    c.amdVfgFlowResolution=s.amdVfgFlowResolution;
+    c.vfgPerfOptimized=s.vfgPerfOptimized;
     c.opticalFlowBackend = s.opticalFlowBackend; c.amdFlowHalfResolution = s.amdFlowHalfResolution;
+    c.nvidiaFlowGrid = s.nvidiaFlowGrid;
     c.nrPolicy = s.nrPolicy;
     c.hdrOutputMode=s.hdrOutputMode;c.fgMotion=s.fgMotion;c.srMotion=s.srMotion;c.nrMotion=s.nrMotion;
     c.hdrCurve=s.hdrCurve;c.hdrMetadata=s.hdrMetadata;
+    c.nrModelLab=s.nrModelLab;
     return c;
 }
 
@@ -694,14 +726,21 @@ void ChainGlobalSettings::apply(EnhancementSettings& s) const {
     s.nrPolicy = nrPolicy;
     s.hdrOutputMode=hdrOutputMode;s.fgMotion=fgMotion;s.srMotion=srMotion;s.nrMotion=nrMotion;
     s.hdrCurve=hdrCurve;s.hdrMetadata=hdrMetadata;
+    s.nrModelLab=nrModelLab;
     s.srTarget = srTarget; s.videoSrQuality = videoSrQuality; s.dlssSrModel = dlssSrModel;
-    s.fsrSrSharpness=fsrSrSharpness;
+    s.fsrSrVersion = fsrSrVersion;
+    s.fsrSrSharpness=fsrSrSharpness;s.vsrStrength=vsrStrength;s.nisSharpness=nisSharpness;
     s.srPrescale = srPrescale; s.srOutput = srOutput;
     s.smartSr = smartSr;
     s.dualSrEnabled=dualSrEnabled;s.dualSrTarget=dualSrTarget;s.dualSrQuality=dualSrQuality;
     s.frameGenerationBackend = fgBackend; s.flow = flow;
     s.vfgQuality=vfgQuality;
+    s.vfgFlowResolution=vfgFlowResolution;
+    s.vfgHighFlowResolution=vfgHighFlowResolution;
+    s.amdVfgFlowResolution=amdVfgFlowResolution;
+    s.vfgPerfOptimized=vfgPerfOptimized;
     s.opticalFlowBackend = opticalFlowBackend; s.amdFlowHalfResolution = amdFlowHalfResolution;
+    s.nvidiaFlowGrid = nvidiaFlowGrid;
 }
 
 ChainConfiguration ChainConfiguration::capture(const EffectChain& chain, const EnhancementSettings& s, int nr, int colour) {
@@ -719,10 +758,14 @@ void ChainConfiguration::apply(EnhancementSettings& s) const {
 
 bool ChainConfiguration::operator==(const ChainConfiguration& other) const {
     return chain == other.chain && srTarget == other.srTarget && videoSrQuality == other.videoSrQuality && dlssSrModel == other.dlssSrModel &&
-        fsrSrSharpness==other.fsrSrSharpness && srPrescale == other.srPrescale && srOutput == other.srOutput && smartSr == other.smartSr &&
+        fsrSrVersion == other.fsrSrVersion && fsrSrSharpness==other.fsrSrSharpness && vsrStrength==other.vsrStrength && nisSharpness==other.nisSharpness && srPrescale == other.srPrescale && srOutput == other.srOutput && smartSr == other.smartSr &&
         dualSrEnabled==other.dualSrEnabled&&dualSrTarget==other.dualSrTarget&&dualSrQuality==other.dualSrQuality&&
-        fgBackend == other.fgBackend && vfgQuality == other.vfgQuality && flow == other.flow && opticalFlowBackend == other.opticalFlowBackend &&
-        amdFlowHalfResolution == other.amdFlowHalfResolution && nrPolicy == other.nrPolicy &&
+        fgBackend == other.fgBackend && vfgQuality == other.vfgQuality && vfgFlowResolution == other.vfgFlowResolution &&
+        vfgHighFlowResolution == other.vfgHighFlowResolution && amdVfgFlowResolution == other.amdVfgFlowResolution &&
+        vfgPerfOptimized == other.vfgPerfOptimized &&
+        flow == other.flow && opticalFlowBackend == other.opticalFlowBackend &&
+        amdFlowHalfResolution == other.amdFlowHalfResolution && nvidiaFlowGrid == other.nvidiaFlowGrid &&
+        nrPolicy == other.nrPolicy &&
         // The author's own rendering globals had the same blind spot: a change to
         // the HDR output mode or to a motion source compared equal, so
         // persistSession() took its early return and the choice was lost on the
@@ -730,7 +773,7 @@ bool ChainConfiguration::operator==(const ChainConfiguration& other) const {
         hdrOutputMode == other.hdrOutputMode && fgMotion == other.fgMotion &&
         srMotion == other.srMotion && nrMotion == other.nrMotion &&
         selectedNr == other.selectedNr && selectedColour == other.selectedColour &&
-        hdrCurve == other.hdrCurve && hdrMetadata == other.hdrMetadata &&
+        hdrCurve == other.hdrCurve && hdrMetadata == other.hdrMetadata && nrModelLab == other.nrModelLab &&
         ((!editor && !other.editor) || (editor && other.editor && *editor == *other.editor));
 }
 
@@ -755,7 +798,7 @@ bool ChainConfiguration::valid() const {
             if (!parameters->validate().empty()) return false;
         }
     }
-    if (!validateChain(chain).accepted || chain.fgMultiplier < 2 || chain.fgMultiplier > (fgBackend==FrameGenerationBackend::Vfg?8u:6u) ||
+    if (!validateChain(chain).accepted || chain.fgMultiplier < 2 || chain.fgMultiplier > ((fgBackend==FrameGenerationBackend::Vfg||fgBackend==FrameGenerationBackend::AmdVfg)?8u:6u) ||
         !pipeline::validNrSizePolicy(nrPolicy)) return false;
     const auto& selectable = editor ? editor->nodes : chain;
     const auto selectionOk = [&](int index, EffectType type) {
@@ -797,8 +840,15 @@ bool ChainSession::select(ChainMode mode) {
     return true;
 }
 
-bool requiresGraphRebuild(const EnhancementSettings& savedPrevious, const EnhancementSettings& savedNext) {
-    const auto previous=savedPrevious.activeVideoSettings();const auto next=savedNext.activeVideoSettings();
+bool requiresGraphRebuild(const EnhancementSettings& savedPrevious, const EnhancementSettings& savedNext,
+                          bool sameFixedNrPlan) {
+    const auto previous=savedPrevious.activeVideoSettings();
+    auto next=savedNext.activeVideoSettings();
+    if (sameFixedNrPlan) {
+        next.nrPolicy = previous.nrPolicy;
+        for (uint32_t i=0; i<std::min(previous.nrLayerCount,next.nrLayerCount)&&i<next.nrLayers.size(); ++i)
+            next.nrLayers[i].sizePolicy = previous.nrLayers[i].sizePolicy;
+    }
     if(!previous.sameNrTopology(next))return true;
     // Everything the graph allocates or branches on. Live uniform parameters
     // (NR model/residual sliders, colour values, protection rectangles, audio,
@@ -830,13 +880,25 @@ bool requiresGraphRebuild(const EnhancementSettings& savedPrevious, const Enhanc
     if(previous.dualSrEnabled!=next.dualSrEnabled||previous.dualSrTarget!=next.dualSrTarget||previous.dualSrQuality!=next.dualSrQuality)return true;
     // A different DLSS SR model (render preset) needs a new SR feature.
     if (previous.dlssSrModel != next.dlssSrModel) return true;
+    // The FSR SR provider generation is chosen when the context is created; the
+    // sharpening is a dispatch uniform and never forces a rebuild.
+    if (previous.fsrSrVersion != next.fsrSrVersion) return true;
     if (previous.frameGenerationBackend != next.frameGenerationBackend) return true;
     if (previous.vfgQuality != next.vfgQuality) return true;
+    if (previous.vfgFlowResolution != next.vfgFlowResolution || previous.vfgHighFlowResolution != next.vfgHighFlowResolution ||
+        previous.amdVfgFlowResolution != next.amdVfgFlowResolution) return true;
     if (previous.opticalFlowBackend != next.opticalFlowBackend) return true;
     if (previous.amdFlowHalfResolution != next.amdFlowHalfResolution) return true;
+    if (previous.amdFlowPyramid != next.amdFlowPyramid) return true;
+    if (previous.amdFlowObject != next.amdFlowObject) return true;
+    if (previous.nvidiaFlowGrid != next.nvidiaFlowGrid) return true;
     if (previous.fgMotionRefine != next.fgMotionRefine) return true;
+    if (previous.fgBorderGuard != next.fgBorderGuard) return true;
+    if (previous.fgAntiFlicker != next.fgAntiFlicker) return true;
     if (previous.dlssgLite != next.dlssgLite) return true;
     if (previous.vfgAutoRegulate != next.vfgAutoRegulate) return true;
+    if (previous.fgSmooth != next.fgSmooth) return true;
+    if (previous.vfgPerfOptimized != next.vfgPerfOptimized) return true;
     if (previous.hudAllEffects != next.hudAllEffects || previous.subtitleHold != next.subtitleHold) return true;
     // Live HUD Lock owns its mask and compose passes (pipeline/HudLock.h).
     if ((next.hudAllEffects || (previous.multiplier > 1 && next.multiplier > 1)) &&
@@ -850,7 +912,7 @@ bool requiresGraphRebuild(const EnhancementSettings& savedPrevious, const Enhanc
         previous.srMotion != next.srMotion || previous.nrMotion != next.nrMotion) return true;
     if (previous.color.lutNameString() != next.color.lutNameString()) return true;
     // The LUT's input space changes which table the colour stage binds.
-    if (previous.color.lutInputSpace != next.color.lutInputSpace) return true;
+    if (previous.color.lutInputSpace != next.color.lutInputSpace || previous.color.afterNr != next.color.afterNr) return true;
     // Anti-aliasing: method, tier and temporal mode decide the passes and textures.
     if(previous.additionalAntiAliasCount!=next.additionalAntiAliasCount)return true;
     if(!previous.antiAlias.sameStructure(next.antiAlias))return true;
@@ -865,7 +927,7 @@ bool requiresGraphRebuild(const EnhancementSettings& savedPrevious, const Enhanc
     for(uint32_t i=0;i<std::min(next.additionalColorCount,kMaxColorInstances-1);++i){
         const auto& a=previous.additionalColors[i];
         const auto& b=next.additionalColors[i];
-        if(a.enabled!=b.enabled||a.lutName!=b.lutName||a.lutInputSpace!=b.lutInputSpace)return true;
+        if(a.enabled!=b.enabled||a.afterNr!=b.afterNr||a.lutName!=b.lutName||a.lutInputSpace!=b.lutInputSpace)return true;
     }
     // Arbitrary inter-effect node ordering remains the separate P3 executor.
     return false;

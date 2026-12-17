@@ -33,19 +33,41 @@ Rectangle {
                 Layout.fillWidth: true
                 VButton {
                     Layout.fillWidth: true
-                    text: qsTr("性能与耗时") + (panel.expanded ? "  ▾" : "  ▸")
+                    text: qsTr("Performance and timing") + (panel.expanded ? "  ▾" : "  ▸")
                     onClicked: panel.expanded = !panel.expanded
                 }
                 VButton {
-                    text: qsTr("%1 关闭").arg("Home")
+                    text: qsTr("%1 to close").arg("Home")
                     onClicked: panel.closeRequested()
                 }
             }
-            Text {
-                text: veyra.submitFpsLabel + " " + (veyra.submitFpsKnown ? veyra.submitFps.toFixed(1) + " FPS" : "—")
-                color: Theme.t1
-                font.family: Theme.fontMono
-                font.pixelSize: Theme.fsSmall
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Text {
+                    text: veyra.submitFpsLabel + " " + (veyra.submitFpsKnown ? veyra.submitFps.toFixed(1) : "—")
+                    color: Theme.t2
+                    font.family: Theme.fontMono
+                    font.pixelSize: Theme.fsSmall
+                }
+                Text {
+                    text: qsTr("Display") + " " + (veyra.scanoutFpsKnown ? veyra.scanoutFps.toFixed(1) : "—")
+                    color: veyra.scanoutFpsKnown ? Theme.ok : Theme.t2
+                    font.family: Theme.fontMono
+                    font.pixelSize: Theme.fsSmall
+                    HoverHandler { id: panelScanoutHover }
+                    ToolTip.visible: panelScanoutHover.hovered && veyra.scanoutFpsHint.length > 0
+                    ToolTip.text: veyra.scanoutFpsHint
+                }
+                Text {
+                    text: qsTr("1% low") + " " + (veyra.scanoutLowFpsKnown ? veyra.scanoutLowFps.toFixed(1) : "—")
+                    color: Theme.t1
+                    font.family: Theme.fontMono
+                    font.pixelSize: Theme.fsSmall
+                    HoverHandler { id: panelLowHover }
+                    ToolTip.visible: panelLowHover.hovered && veyra.scanoutLowFpsHint.length > 0
+                    ToolTip.text: veyra.scanoutLowFpsHint
+                }
             }
             ProPerfOrbs {
                 Layout.alignment: Qt.AlignHCenter
@@ -55,12 +77,12 @@ Rectangle {
             }
             Text {
                 visible: panel.expanded
-                text: veyra.stageBudgetMs > 0 ? qsTr("源帧预算 %1 ms").arg(veyra.stageBudgetMs.toFixed(2)) : qsTr("源帧预算 —")
+                text: veyra.stageBudgetMs > 0 ? qsTr("Source frame budget %1 ms").arg(veyra.stageBudgetMs.toFixed(2)) : qsTr("Source frame budget —")
                 color: Theme.t2
                 font.family: Theme.fontMono
                 font.pixelSize: Theme.fsSmall
             }
-            VEyebrow { visible: panel.expanded; text: qsTr("GPU · 平均 / P95") }
+            VEyebrow { visible: panel.expanded; text: qsTr("GPU · Mean / P95") }
             Repeater {
                 model: panel.visible && panel.expanded ? veyra.stageTimings.length : 0
                 delegate: TimingRow {

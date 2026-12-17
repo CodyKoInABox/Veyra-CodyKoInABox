@@ -25,7 +25,7 @@ Rectangle {
         property bool exportPaused: false
         property bool exportHevc: false
         property bool exportCompletionSound: true
-        // 导出时关闭正在播放的内容 reads the preference map like the real bridge.
+        // Close playing content when exporting reads the preference map like the real bridge.
         property var preferences: ({ exportStopsPlayback: true })
         function setPreference(key, value) { const next = Object.assign({}, preferences); next[key] = value; preferences = next; return true }
         property bool exportSelectionEditable: true
@@ -41,11 +41,11 @@ Rectangle {
         property real exportProgress: 0
         property real exportTrimStart: 0
         property real exportTrimEnd: 0
-        property string exportPresetName: "当前播放设置"
+        property string exportPresetName: "Current playback settings"
         property string exportTarget: "E:/output"
-        property string exportStatus: "添加文件后，点击开始导出"
+        property string exportStatus: "Add files, then click Start export"
         property var exportTracks: []
-        property var presetChoices: [{id: "-1",label: "当前播放设置"}]
+        property var presetChoices: [{id: "-1",label: "Current playback settings"}]
         property bool imageBatchActive: false
         property string imageBatchStatus: ""
         property int compareMode: 0

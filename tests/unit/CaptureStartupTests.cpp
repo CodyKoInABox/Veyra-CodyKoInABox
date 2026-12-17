@@ -40,6 +40,17 @@ void testDriverCadence(){
     expect(simulate(period*2,period*2,9*second,false)==0,"a genuinely negotiated lower cadence is not mistaken for sample drift");
     expect(simulate(period*2,period,9*second,true)==0,"mailbox pressure does not trigger a device reopen");
     expect(simulate(period*2,period,second/2,false)==0,"low callback rate without clock drift does not reopen");
+    // Issue #389: Elgato 4K S stalls to ~0.74 FPS (1.351 s per callback) while PTS stays nominal (60 fps).
+    {
+        CaptureDriverCadence watch60;
+        constexpr int64_t period60=166720;
+        int64_t host=second,pts=period60,first=0;
+        for(int i=0;i<20;++i){
+            if(watch60.observe(host,pts,9*second,period60,0)&&!first)first=host-second;
+            host+=13510000;pts+=period60;
+        }
+        expect(first>=5*second&&first<=8*second,"Issue #389 1.35 s / 0.74 FPS stall triggers auto-reconnect");
+    }
 }
 void testReconnectBudget() {
 
@@ -124,14 +135,14 @@ int main(int argc, char** argv) {
     expect(!isCaptureDisconnect(HRESULT_FROM_WIN32(ERROR_NO_SYSTEM_RESOURCES)) && !isCaptureDisconnect(E_ACCESSDENIED),
            "resource and privacy errors stay distinct from disconnects");
     expect(std::wstring_view(captureFailureAdvice(HRESULT_FROM_WIN32(ERROR_NO_SYSTEM_RESOURCES)))
-               .starts_with(L"驱动报告系统资源不足。"), "0x800705AA is a driver resource error");
+               .starts_with(L"The driver reports insufficient system resources."), "0x800705AA is a driver resource error");
     expect(std::wstring_view(captureFailureAdvice(HRESULT_FROM_WIN32(ERROR_BUSY)))
-               .starts_with(L"设备当前忙。"), "0x800700AA is a busy device");
-    expect(std::wstring_view(captureFailureAdvice(E_ACCESSDENIED)).starts_with(L"访问被拒绝。"),
+               .starts_with(L"The device is busy."), "0x800700AA is a busy device");
+    expect(std::wstring_view(captureFailureAdvice(E_ACCESSDENIED)).starts_with(L"Access was denied."),
            "access errors point to Windows privacy");
-    expect(std::wstring_view(captureFailureAdvice(VFW_E_CANNOT_CONNECT)).starts_with(L"驱动无法连接所选格式。"),
+    expect(std::wstring_view(captureFailureAdvice(VFW_E_CANNOT_CONNECT)).starts_with(L"The driver could not connect using the selected format."),
            "DirectShow format errors point to format selection");
-    expect(std::wstring_view(captureFailureAdvice(E_FAIL)).starts_with(L"请检查设备连接与驱动"),
+    expect(std::wstring_view(captureFailureAdvice(E_FAIL)).starts_with(L"Check the device connection and driver"),
            "generic HRESULT gets generic diagnostics");
     if (argc == 2) {
         const auto expected = std::format(L"PID {}", std::strtoul(argv[1], nullptr, 10));
@@ -155,7 +166,7 @@ int main(int argc, char** argv) {
         CaptureCardSource capture;
         const HANDLE owner = CreateMutexW(nullptr, FALSE, name.c_str());
         expect(owner != nullptr, "mock reservation created");
-        expect(!capture.configure(desc) && capture.errorMessage().starts_with(L"另一个 Veyra"),
+        expect(!capture.configure(desc) && capture.errorMessage().starts_with(L"Another Veyra"),
                "same-device reservation stops capture before driver negotiation");
         if (owner) CloseHandle(owner);
         expect(!capture.configure(desc)

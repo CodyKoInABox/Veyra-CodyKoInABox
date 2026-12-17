@@ -10,7 +10,7 @@ void cameraAction(QmlPlayerBridge& bridge,Action&& action){
     try{action();return;}
     catch(const std::exception& e){log::error("virtual-camera",e.what());}
     catch(...){log::error("virtual-camera","unknown camera action failure");}
-    emit bridge.notice(QmlPlayerBridge::tr("虚拟摄像机操作失败，请查看日志"),true);
+    emit bridge.notice(QmlPlayerBridge::tr("Virtual camera operation failed. Check the log."),true);
 }
 }
 bool QmlPlayerBridge::virtualCameraEnabled()const{return impl_->virtualCameraState.value("active").toBool();}
@@ -23,12 +23,19 @@ void QmlPlayerBridge::setVirtualCameraEnabled(bool enabled){
     cameraAction(*this,[&]{
         std::wstring error;
         const bool before=virtualCameraEnabled();
+        const auto previousError=impl_->virtualCameraState.value("error").toString();
         if(impl_->engine.setVirtualCamera(enabled,uint32_t(virtualCameraFps()),error)){
-            if(enabled&&!before)emit notice(tr("虚拟摄像机已启用，在直播软件中选择 Veyra Virtual Camera"),false);
-        }else if(!error.empty()&&!impl_->engine.virtualCameraSnapshot().failed){
-            emit notice(i18n::text(error),true);
+            if(enabled&&!before)emit notice(tr("Virtual camera enabled. Select Veyra Virtual Camera in your streaming app."),false);
+            pollVirtualCamera();
+        }else{
+            pollVirtualCamera();
+            if(!error.empty()){
+                const auto translated=i18n::text(error);
+                if(previousError==translated||!impl_->virtualCameraState.value("failed").toBool()||
+                   impl_->virtualCameraState.value("error").toString()!=translated)
+                    emit notice(translated,true);
+            }
         }
-        pollVirtualCamera();
     });
 }
 void QmlPlayerBridge::uninstallVirtualCamera(){
@@ -41,7 +48,7 @@ void QmlPlayerBridge::uninstallVirtualCamera(){
             if(previousError==translated||impl_->virtualCameraState.value("setupError").toString()!=translated)
                 emit notice(translated,true);
         }else{
-            if(!impl_->engine.virtualCameraSnapshot().installing)emit notice(tr("已卸载当前用户的 Veyra 虚拟摄像机"),false);
+            if(!impl_->engine.virtualCameraSnapshot().installing)emit notice(tr("Veyra virtual camera removed for the current user."),false);
             pollVirtualCamera();
         }
     });
@@ -56,7 +63,7 @@ void QmlPlayerBridge::installVirtualCamera(){
             if(previousError==translated||impl_->virtualCameraState.value("setupError").toString()!=translated)
                 emit notice(translated,true);
         }else{
-            emit notice(tr("请在 Windows 弹窗中确认管理员安装"),false);
+            emit notice(tr("Approve the administrator installation in the Windows prompt."),false);
             pollVirtualCamera();
         }
     });
@@ -64,6 +71,23 @@ void QmlPlayerBridge::installVirtualCamera(){
 void QmlPlayerBridge::pollVirtualCamera(){
     cameraAction(*this,[&]{
         const auto s=impl_->engine.virtualCameraSnapshot();
+        auto& i=*impl_;
+        if(i.hasLastVirtualCam &&
+           s.active==i.lastVcActive && s.installed==i.lastVcInstalled && s.failed==i.lastVcFailed &&
+           s.systemInstalled==i.lastVcSysInstalled && s.installing==i.lastVcInstalling &&
+           s.systemOutdated==i.lastVcOutdated && s.width==i.lastVcW && s.height==i.lastVcH &&
+           s.fpsLimit==i.lastVcFpsLim && s.processingWidth==i.lastVcProcW && s.processingHeight==i.lastVcProcH &&
+           s.consumerFps==i.lastVcConsFps && s.presentedFps==i.lastVcPresFps &&
+           s.frames==i.lastVcFrames && s.dropped==i.lastVcDropped &&
+           s.error==i.lastVcError && s.setupError==i.lastVcSetupError) return;
+        i.hasLastVirtualCam=true;
+        i.lastVcActive=s.active; i.lastVcInstalled=s.installed; i.lastVcFailed=s.failed;
+        i.lastVcSysInstalled=s.systemInstalled; i.lastVcInstalling=s.installing;
+        i.lastVcOutdated=s.systemOutdated; i.lastVcW=s.width; i.lastVcH=s.height;
+        i.lastVcFpsLim=s.fpsLimit; i.lastVcProcW=s.processingWidth; i.lastVcProcH=s.processingHeight;
+        i.lastVcConsFps=s.consumerFps; i.lastVcPresFps=s.presentedFps;
+        i.lastVcFrames=s.frames; i.lastVcDropped=s.dropped;
+        i.lastVcError=s.error; i.lastVcSetupError=s.setupError;
         QVariantMap state{{"active",s.active},{"installed",s.installed},{"failed",s.failed},
             {"systemInstalled",s.systemInstalled},{"installing",s.installing},
             {"width",s.width},{"height",s.height},{"fpsLimit",s.fpsLimit},{"consumerFps",s.consumerFps},
@@ -77,7 +101,7 @@ void QmlPlayerBridge::pollVirtualCamera(){
         if(s.failed&&!s.error.empty()&&old.value("error")!=state.value("error"))emit notice(state.value("error").toString(),true);
         if(!s.setupError.empty()&&old.value("setupError")!=state.value("setupError"))emit notice(state.value("setupError").toString(),true);
         if(old.value("installing").toBool()&&!s.installing&&s.setupError.empty())
-            emit notice(s.systemInstalled?tr("摄像机组件已安装，请刷新或重新打开直播软件"):tr("虚拟摄像机设备已卸载"),false);
+            emit notice(s.systemInstalled?tr("Camera components installed. Refresh or reopen your streaming app."):tr("Virtual camera device removed."),false);
     });
 }
 }

@@ -1,7 +1,38 @@
 // QML bridge: Chain responsibilities.
 #include "../QmlPlayerBridge_p.h"
+#include "veyra/engine/NrLabRecipe.h"
 
 namespace veyra::ui {
+namespace {
+struct FineTuneControl {
+    const char* key;
+    float engine::NrFineTuneSettings::*member;
+};
+constexpr FineTuneControl kFineTuneControls[] = {
+    {"maxBrighten", &engine::NrFineTuneSettings::maxBrighten}, {"maxDarken", &engine::NrFineTuneSettings::maxDarken},
+    {"hue", &engine::NrFineTuneSettings::hue}, {"maxChroma", &engine::NrFineTuneSettings::maxChroma},
+    {"shadows", &engine::NrFineTuneSettings::shadows}, {"midtones", &engine::NrFineTuneSettings::midtones},
+    {"highlights", &engine::NrFineTuneSettings::highlights}, {"tone", &engine::NrFineTuneSettings::tone},
+    {"texture", &engine::NrFineTuneSettings::texture}, {"clarity", &engine::NrFineTuneSettings::clarity},
+    {"radius", &engine::NrFineTuneSettings::radius},
+    {"darkHalo", &engine::NrFineTuneSettings::darkHalo}, {"brightHalo", &engine::NrFineTuneSettings::brightHalo},
+};
+// A real NR layer that an enabled residual layer still needs: without it that
+// residual layer has no earlier real NR layer, which validateChain refuses. The
+// UI refuses such a removal up front instead of fading out a card that stays.
+bool nrStackDependsOn(const engine::EffectChain& chain,int index){
+    const auto& target=chain.nodes[index];
+    if(target.type!=engine::EffectType::NrEnhance||!target.enabled||target.nr.residualStack)return false;
+    bool real=false;
+    for(uint32_t i=0;i<chain.nodeCount;++i){
+        const auto& node=chain.nodes[i];
+        if(int(i)==index||node.type!=engine::EffectType::NrEnhance||!node.enabled)continue;
+        if(!node.nr.residualStack)real=true;
+        else if(!real)return true;
+    }
+    return false;
+}
+}
 // --- chain ------------------------------------------------------------------
 // The settings the UI is showing: the facade's pending copy, which the engine
 // has been asked to apply. One accessor so every property reads the same value.
@@ -28,7 +59,8 @@ QVariantList QmlPlayerBridge::chain() const {
                 const auto option=choice.toMap();
                 if(option.value("id").toString()==fgBackendName())item["label"]=option.value("label");
             }
-        if(node.type==engine::EffectType::NrEnhance)item["label"]=tr("NR 画面增强 · 第 %1 层").arg(++nrOrdinal);
+        if(node.type==engine::EffectType::NrEnhance)
+            item["label"]=(node.nr.residualStack?tr("NR residual layer %1"):tr("NR enhancement · layer %1")).arg(++nrOrdinal);
         item["enabled"] = node.enabled;
         item["x"] = double(node.viewX);
         item["y"] = double(node.viewY);
@@ -43,14 +75,55 @@ QVariantList QmlPlayerBridge::chain() const {
 
 QVariantList QmlPlayerBridge::nrLayers() const {
     QVariantList out;
-    for(uint32_t i=0;i<impl_->chain.nodeCount;++i){const auto& node=impl_->chain.nodes[i];
+    const auto lab = settings().nrModelLab;
+    const auto& chain=impl_->chain;
+    const bool nodeMode=chain.mode==engine::ChainMode::Node;
+    struct StackAvailability { bool earlierReal=false,segmentHasReal=false; };
+    std::array<StackAvailability,engine::kMaxChainNodes> availability{};
+    bool earlierReal=false, segmentHasReal=false;
+    const auto visit=[&](uint32_t i){
+        const auto& node=chain.nodes[i];
+        if(node.type!=engine::EffectType::NrEnhance){
+            if(node.enabled&&nodeMode)segmentHasReal=false;
+            return;
+        }
+        availability[i]={earlierReal,segmentHasReal};
+        if(node.enabled&&!node.nr.residualStack)earlierReal=segmentHasReal=true;
+    };
+    if(nodeMode){
+        // Editor insertion order may differ from the path connected to the output.
+        const auto& layout=impl_->layout;
+        uint32_t id=layout.inputNext;
+        for(uint32_t count=0;id>engine::NodeGraphLayout::Output&&count<chain.nodeCount;++count){
+            const int index=layout.indexOf(chain,id);
+            if(index<0)break;
+            visit(uint32_t(index));
+            id=layout.next[size_t(index)];
+        }
+        if(id!=engine::NodeGraphLayout::Output)availability={};
+    }else{
+        for(uint32_t i=0;i<chain.nodeCount;++i)visit(i);
+    }
+    for(uint32_t i=0;i<chain.nodeCount;++i){
+        const auto& node=chain.nodes[i];
         if(node.type!=engine::EffectType::NrEnhance)continue;
         const auto& n=node.nr;
-        out<<QVariantMap{{"index",int(i)},{"enabled",node.enabled},{"sizePolicy",int(n.sizePolicy)},{"runtime",int(engine::currentNrRuntime(n.runtime))},
+        const auto model = n.residualStack?std::nullopt:engine::nrLabModel(n.runtime, n.model);
+        QVariantMap fine{{"enabled", n.residual.fineTune.enabled}};
+        for (const auto& control : kFineTuneControls)
+            fine.insert(QLatin1String(control.key), n.residual.fineTune.*(control.member));
+        out<<QVariantMap{{"index",int(i)},{"id",impl_->chain.mode==engine::ChainMode::Node?impl_->layout.ids[i]:i+2},
+            {"enabled",node.enabled},{"sizePolicy",int(n.sizePolicy)},{"runtime",int(engine::currentNrRuntime(n.runtime))},
+            {"residualStack",n.residualStack},{"stackAvailable",availability[i].earlierReal},{"stackHasBase",availability[i].segmentHasReal},
+            {"stackStrength",n.stackStrength},{"stackLimit",n.stackLimit},{"stackDetail",n.stackDetail},
+            {"stackRequired",nrStackDependsOn(chain,int(i))},
+            {"fineTune",fine},{"labModel",model ? int(*model) : 0},{"labEnabled",model && lab.enabled(*model)},
+            {"labCanUndo",model && impl_->previousNrLab[size_t(int(*model)-1)].has_value()},
             {"manualSize",pipeline::manualNrSizePolicy(n.sizePolicy)},{"sizePercent",int(pipeline::nrSizePercent(n.sizePolicy))},
             {"intensity",n.model.intensity},{"tone",n.model.tone},{"structure",n.model.structure},
             {"skin",n.model.skin},{"style",n.model.style},{"autoMask",bool(n.model.autoMask)},
-            {"uiCorrection",bool(n.model.uiCorrection)},{"performance",n.model.performance},{"total",n.residual.total},
+            {"uiCorrection",bool(n.model.uiCorrection)},{"performance",n.model.performance},
+            {"hdrHighlightProtection",n.model.hdrHighlightProtection},{"total",n.residual.total},
             {"darken",n.residual.darken},{"brighten",n.residual.brighten},
             {"color",n.residual.color},{"luminance",n.residual.luminance},{"temporal",n.temporal},
             {"antiFlicker",int(n.antiFlicker)},
@@ -65,24 +138,331 @@ QVariantList QmlPlayerBridge::nrLayers() const {
     return out;
 }
 
+std::optional<ngx::NrWeightModel> QmlPlayerBridge::nrLabModelAt(int index, int expectedModel) const {
+    if (index < 0 || uint32_t(index) >= impl_->chain.nodeCount) return {};
+    const auto& node = impl_->chain.nodes[size_t(index)];
+    if (node.type != engine::EffectType::NrEnhance || node.nr.residualStack) return {};
+    const auto model = engine::nrLabModel(node.nr.runtime, node.nr.model);
+    return model && int(*model) == expectedModel ? model : std::nullopt;
+}
+
+namespace {
+int extractNrBlockIndex(std::string_view label) {
+    if (!label.starts_with("Block ")) return -1;
+    size_t pos = 6;
+    if (pos >= label.size() || label[pos] < '0' || label[pos] > '9') return -1;
+    int value = 0;
+    while (pos < label.size() && label[pos] >= '0' && label[pos] <= '9') {
+        value = value * 10 + (label[pos] - '0');
+        ++pos;
+    }
+    return value;
+}
+
+QString localizeNrAxisLabel(const ngx::NrWeightAxisSpec& axis) {
+    const std::string_view raw = axis.label;
+    if (const int block = extractNrBlockIndex(raw); block >= 0) {
+        if (raw.ends_with(" strength")) return QmlPlayerBridge::tr("Neural Block #%1 · Response Gain").arg(block);
+        if (raw.ends_with(" position bias")) return QmlPlayerBridge::tr("Neural Block #%1 · Spatial Position").arg(block);
+        if (raw.ends_with(" temperature")) return QmlPlayerBridge::tr("Neural Block #%1 · Temperature").arg(block);
+    }
+    if (raw == "Style conditioning offset") return QmlPlayerBridge::tr("Style Tone Offset");
+    if (raw == "Tone conditioning offset") return QmlPlayerBridge::tr("Tone Contrast Offset");
+    if (raw == "Structure conditioning offset") return QmlPlayerBridge::tr("Structure Texture Offset");
+    if (raw == "Chroma direction") return QmlPlayerBridge::tr("Chroma Bias Vector");
+    if (raw == "Luma direction") return QmlPlayerBridge::tr("Luminance Bias Vector");
+    if (raw == "Noise direction") return QmlPlayerBridge::tr("Grain Texture Bias");
+    if (raw == "Mid attention gain") return QmlPlayerBridge::tr("Mid-Layer Global Attention Weight");
+    if (raw == "Late attention gain") return QmlPlayerBridge::tr("Deep Semantic Attention Weight");
+    if (raw == "Decoder skip gain") return QmlPlayerBridge::tr("Decoder Skip-Connection Master Gain");
+    if (raw == "RGB output gain") return QmlPlayerBridge::tr("Master Color Output Gain");
+    if (raw == "Style sensitivity") return QmlPlayerBridge::tr("Style Response Sensitivity");
+    if (raw == "Tone sensitivity") return QmlPlayerBridge::tr("Tone Response Sensitivity");
+    if (raw == "Structure sensitivity") return QmlPlayerBridge::tr("Structure Response Sensitivity");
+    if (raw == "Skin sensitivity") return QmlPlayerBridge::tr("Skin Texture Sensitivity");
+    if (raw == "Mask sensitivity") return QmlPlayerBridge::tr("Smart Mask Sensitivity");
+    if (raw == "Encoder shallow Q gain") return QmlPlayerBridge::tr("Encoder Shallow Texture Focus");
+    if (raw == "Encoder deep Q gain") return QmlPlayerBridge::tr("Encoder Deep Contour Focus");
+    if (raw == "Global attention Q gain") return QmlPlayerBridge::tr("Global Frame Lighting Focus");
+    if (raw == "Decoder broad Q gain") return QmlPlayerBridge::tr("Decoder Broad Lighting Focus");
+    if (raw == "Decoder medium Q gain") return QmlPlayerBridge::tr("Decoder Mid-Freq Form Focus");
+    if (raw == "Decoder entry Q gain") return QmlPlayerBridge::tr("Decoder Entry Feature Focus");
+    if (raw == "Decoder fine Q gain") return QmlPlayerBridge::tr("Decoder Fine Material Focus");
+    if (raw == "Skip 512 gain") return QmlPlayerBridge::tr("Deep 512ch Skip Gain");
+    if (raw == "Skip 256 gain") return QmlPlayerBridge::tr("Mid-Deep 256ch Skip Gain");
+    if (raw == "Skip 128 gain") return QmlPlayerBridge::tr("Shallow-Mid 128ch Skip Gain");
+    if (raw == "Skip 64 gain") return QmlPlayerBridge::tr("Shallow 64ch Skip Gain");
+    if (raw == "Full-resolution low-band gain") return QmlPlayerBridge::tr("Full-Res Low-Frequency Lighting Gain");
+    if (raw == "Full-resolution source gain") return QmlPlayerBridge::tr("Full-Res Original Skip Gain");
+    if (raw == "History output gain") return QmlPlayerBridge::tr("Temporal Feedback Gain");
+    if (raw == "ViT FFN residual gain") return QmlPlayerBridge::tr("Deep Feed-Forward Gain");
+    if (raw == "ViT attention residual gain") return QmlPlayerBridge::tr("Deep Attention Residual Gain");
+    if (raw == "Noise input gain") return QmlPlayerBridge::tr("Noise Feature Input Weight");
+    if (raw == "Source input gain") return QmlPlayerBridge::tr("Source Signal Input Weight");
+    if (raw == "History input gain") return QmlPlayerBridge::tr("Temporal History Input Weight");
+    if (raw == "Keep-cap conditioning") return QmlPlayerBridge::tr("Fidelity Clamp Guard");
+    return QString::fromUtf8(raw.data(), qsizetype(raw.size()));
+}
+
+QString localizeNrLabRecipeError(const std::string& raw) {
+    const std::string_view sv(raw);
+    if (sv.starts_with("Duplicate Model Lab axis "))
+        return QmlPlayerBridge::tr("Duplicate weight entry in recipe: %1").arg(QString::fromUtf8(sv.substr(25).data(), qsizetype(sv.size() - 25)));
+    if (sv.starts_with("Invalid value for Model Lab axis "))
+        return QmlPlayerBridge::tr("Invalid or out-of-range weight value: %1").arg(QString::fromUtf8(sv.substr(33).data(), qsizetype(sv.size() - 33)));
+    if (sv == "Model Lab recipe has a duplicate or different model") return QmlPlayerBridge::tr("Recipe model variant mismatch or duplicate declaration");
+    if (sv == "Invalid or repeated Model Lab enable state") return QmlPlayerBridge::tr("Invalid or duplicate enable state in recipe");
+    if (sv == "Invalid or repeated Model Lab axis count") return QmlPlayerBridge::tr("Invalid or duplicate parameter count field in recipe");
+    if (sv == "Model Lab recipe contains an unknown or different-model axis") return QmlPlayerBridge::tr("Recipe contains unknown parameters or parameters for another model");
+    if (sv == "Incomplete Model Lab recipe") return QmlPlayerBridge::tr("Weight recipe content is incomplete");
+    if (sv == "Invalid or repeated legacy Model Lab slot marker") return QmlPlayerBridge::tr("Invalid or duplicate legacy profile slot tag");
+    if (sv == "Invalid or repeated legacy Model Lab enable state") return QmlPlayerBridge::tr("Invalid or duplicate legacy profile enable flag");
+    if (sv == "The selected legacy Model Lab slot is empty") return QmlPlayerBridge::tr("The selected legacy profile slot is empty");
+    if (sv == "No supported legacy Model Lab axes were found") return QmlPlayerBridge::tr("No supported legacy weight parameters found");
+    if (sv == "Unknown Model Lab model") return QmlPlayerBridge::tr("Unsupported NR model variant");
+    if (sv == "Model Lab recipe is oversized or contains invalid text") return QmlPlayerBridge::tr("Weight recipe is too large or contains invalid characters");
+    if (sv == "Invalid legacy Model Lab slot") return QmlPlayerBridge::tr("Invalid legacy profile slot number");
+    if (sv == "Model Lab recipe is empty") return QmlPlayerBridge::tr("Clipboard or recipe content is empty");
+    if (sv == "Unsupported Model Lab recipe version") return QmlPlayerBridge::tr("Unsupported weight recipe version");
+    if (sv == "Select the current recipe to import Veyra Model Lab text") return QmlPlayerBridge::tr("Select the current slot to import a Veyra weight recipe");
+    if (sv == "Legacy Model Lab recipes require model A") return QmlPlayerBridge::tr("Legacy profiles only support Model A (turn off Performance-First Model)");
+    return QString::fromUtf8(raw.data(), qsizetype(raw.size()));
+}
+} // namespace
+
+QVariantList QmlPlayerBridge::nrModelLabAxes(int index, int expectedModel) const {
+    const auto model = nrLabModelAt(index, expectedModel);
+    if (!model) return {};
+    const auto lab = settings().nrModelLab;
+    const auto saved = lab.stored(*model);
+    auto value = saved.begin();
+    QVariantList result;
+    for (const auto& axis : ngx::nrWeightAxes(*model)) {
+        while (value != saved.end() && value->id < axis.id) ++value;
+        const bool edited = value != saved.end() && value->id == axis.id;
+        result.append(QVariantMap{{"id", int(axis.id)}, {"key", utf8Of(axis.key)}, {"label", localizeNrAxisLabel(axis)},
+            {"rawLabel", utf8Of(axis.label)}, {"blockIndex", extractNrBlockIndex(axis.label)},
+            {"group", int(axis.group)}, {"minimum", axis.minimum}, {"maximum", axis.maximum},
+            {"neutral", axis.neutral}, {"value", edited ? value->value : axis.neutral},
+            {"supported", axis.supported}, {"edited", edited}});
+    }
+    return result;
+}
+
+bool QmlPlayerBridge::commitNrModelLab(const engine::NrModelLabSettings& lab, ngx::NrWeightModel model, bool undo, bool preview) {
+    auto current = settings();
+    const size_t slot = size_t(int(model) - 1);
+    if (current.nrModelLab == lab) {
+        if (!preview) impl_->nrLabPreviewUndoCaptured[slot] = false;
+        return true;
+    }
+    const auto previous = current.nrModelLab;
+    current.nrModelLab = lab;
+    if (!impl_->commit(current)) return false;
+    auto& saved = impl_->previousNrLab[slot];
+    if (undo) {
+        saved.reset();
+        impl_->nrLabPreviewUndoCaptured[slot] = false;
+    } else if (preview) {
+        if (!impl_->nrLabPreviewUndoCaptured[slot]) {
+            saved = previous;
+            impl_->nrLabPreviewUndoCaptured[slot] = true;
+        }
+    } else {
+        if (!impl_->nrLabPreviewUndoCaptured[slot]) saved = previous;
+        impl_->nrLabPreviewUndoCaptured[slot] = false;
+    }
+    emit settingsChanged();
+    emit nrLayersChanged();
+    return true;
+}
+
+bool QmlPlayerBridge::setNrModelLabEnabled(int index, int expectedModel, bool enabled) {
+    const auto model = nrLabModelAt(index, expectedModel);
+    if (!model) return false;
+    auto lab = settings().nrModelLab;
+    lab.setEnabled(*model, enabled);
+    return commitNrModelLab(lab, *model);
+}
+
+bool QmlPlayerBridge::setNrModelLabAxis(int index, int expectedModel, int id, double value) {
+    const auto model = nrLabModelAt(index, expectedModel);
+    if (!model || !std::isfinite(value)) return false;
+    const auto specs = ngx::nrWeightAxes(*model);
+    const auto axis = std::ranges::find(specs, id, &ngx::NrWeightAxisSpec::id);
+    if (axis == specs.end() || !axis->supported || value < axis->minimum || value > axis->maximum) return false;
+    auto lab = settings().nrModelLab;
+    return lab.set(axis->id, float(value), axis->neutral) && commitNrModelLab(lab, *model);
+}
+
+bool QmlPlayerBridge::setNrModelLabAxesBatch(int index, int expectedModel, const QVariantList& edits, bool preview) {
+    const auto model = nrLabModelAt(index, expectedModel);
+    if (!model || edits.isEmpty()) return false;
+    const auto specs = ngx::nrWeightAxes(*model);
+    auto lab = settings().nrModelLab;
+    bool touched = false;
+    for (const auto& item : edits) {
+        const auto map = item.toMap();
+        const int id = map.value(QStringLiteral("id"), -1).toInt();
+        const double value = map.value(QStringLiteral("value"), 0.0).toDouble();
+        if (!std::isfinite(value)) continue;
+        const auto axis = std::ranges::find(specs, id, &ngx::NrWeightAxisSpec::id);
+        if (axis == specs.end() || !axis->supported) continue;
+        const float clamped = std::clamp(float(value), axis->minimum, axis->maximum);
+        if (lab.set(axis->id, clamped, axis->neutral)) touched = true;
+    }
+    if (!touched && !preview) {
+        impl_->nrLabPreviewUndoCaptured[size_t(int(*model) - 1)] = false;
+        return true;
+    }
+    return touched ? commitNrModelLab(lab, *model, false, preview) : true;
+}
+
+bool QmlPlayerBridge::resetNrModelLab(int index, int expectedModel, int group) {
+    const auto model = nrLabModelAt(index, expectedModel);
+    if (!model || group < -1 || group > int(ngx::NrWeightGroup::BlockTemperature)) return false;
+    auto lab = settings().nrModelLab;
+    for (const auto& axis : ngx::nrWeightAxes(*model))
+        if (group == -1 || group == int(axis.group)) lab.set(axis.id, axis.neutral, axis.neutral);
+    return commitNrModelLab(lab, *model);
+}
+
+bool QmlPlayerBridge::undoNrModelLab(int index, int expectedModel) {
+    const auto model = nrLabModelAt(index, expectedModel);
+    if (!model) return false;
+    const auto& previous = impl_->previousNrLab[size_t(int(*model) - 1)];
+    if (!previous) return false;
+    auto lab = settings().nrModelLab;
+    lab.replaceModel(*model, *previous);
+    return commitNrModelLab(lab, *model, true);
+}
+
+bool QmlPlayerBridge::copyNrModelLabRecipe(int index, int expectedModel) {
+    const auto model = nrLabModelAt(index, expectedModel);
+    if (!model) return false;
+    const auto text = engine::encodeNrLabRecipe(*model, settings().nrModelLab);
+    if (text.empty()) return false;
+    QGuiApplication::clipboard()->setText(utf8Of(text));
+    emit notice(tr("Copied this model’s weight recipe"), false);
+    return true;
+}
+
+bool QmlPlayerBridge::pasteNrModelLabRecipe(int index, int expectedModel, int legacySlot) {
+    const auto model = nrLabModelAt(index, expectedModel);
+    if (!model) return false;
+    const auto text = QGuiApplication::clipboard()->text().toUtf8();
+    const auto decoded = engine::decodeNrLabRecipe({text.constData(), size_t(text.size())}, *model, legacySlot);
+    if (!decoded.error.empty()) {
+        emit notice(tr("Could not import the weight recipe: %1").arg(localizeNrLabRecipeError(decoded.error)), true);
+        return false;
+    }
+    auto lab = settings().nrModelLab;
+    lab.replaceModel(*model, decoded.settings);
+    return commitNrModelLab(lab, *model);
+}
+
+int QmlPlayerBridge::nrLabPreviewMode() const { return impl_->nrPreviewMode; }
+
+bool QmlPlayerBridge::restoreNrLabPreview(uint64_t* revision) {
+    if (revision) *revision = 0;
+    if (!impl_->nrPreviewMode) return true;
+    if (impl_->snapshot.sessionId==impl_->nrPreviewSession && impl_->snapshot.running &&
+        !impl_->engine.requestSettings(impl_->facade.pendingSettings(), engine::runtimeOrder(impl_->activeRuntime()), revision)) return false;
+    if (impl_->nrPreviewMode==3) holdOriginal(false);
+    impl_->nrPreviewMode=0;
+    impl_->nrPreviewRevision=0;
+    emit nrLabPreviewChanged();
+    return true;
+}
+
+bool QmlPlayerBridge::setNrLabPreviewMode(int mode, int index, int expectedModel) {
+    if (mode == 0) return restoreNrLabPreview();
+    using T=engine::TransportState;
+    const auto& snapshot=impl_->snapshot;
+    const auto model=nrLabModelAt(index,expectedModel);
+    if (!model || !snapshot.running || snapshot.capture || screenshotBusy() ||
+        (!snapshot.image && snapshot.transport!=T::Paused)) return false;
+    if (mode==3) {
+        if (!restoreNrLabPreview()) return false;
+        holdOriginal(true);
+        impl_->nrPreviewMode=mode;
+        impl_->nrPreviewSession=snapshot.sessionId;
+        emit nrLabPreviewChanged();
+        return true;
+    }
+    if (impl_->nrPreviewMode==3 && !restoreNrLabPreview()) return false;
+    auto preview=impl_->facade.pendingSettings();
+    if (mode==1) {
+        if (preview.activeNrLayerCount()<2) return false;
+        auto runtime=std::make_unique<engine::EffectChain>(impl_->activeRuntime());
+        uint32_t selected=uint32_t(index);
+        if (impl_->chain.mode==engine::ChainMode::Node) {
+            if (!impl_->validation.accepted) return false;
+            const auto& layout=impl_->layout;
+            uint32_t id=layout.inputNext;
+            for (selected=0;selected<runtime->nodeCount;++selected) {
+                const int editorIndex=layout.indexOf(impl_->chain,id);
+                if (editorIndex<0) return false;
+                if (editorIndex==index) break;
+                id=layout.next[size_t(editorIndex)];
+            }
+        }
+        if (selected>=runtime->nodeCount || !runtime->nodes[selected].enabled) return false;
+        for (uint32_t i=0;i<runtime->nodeCount;++i) {
+            auto& node=runtime->nodes[i];
+            if (i!=selected && node.type==engine::EffectType::NrEnhance) node.enabled=false;
+        }
+        engine::fromChain(*runtime,preview);
+    } else if (mode==2) {
+        const auto& previous=impl_->previousNrLab[size_t(expectedModel-1)];
+        if (!previous) return false;
+        preview.nrModelLab.replaceModel(*model,*previous);
+    } else return false;
+    uint64_t revision=0;
+    if (!impl_->engine.requestSettings(preview,engine::runtimeOrder(impl_->activeRuntime()),&revision)) return false;
+    impl_->nrPreviewMode=mode;
+    impl_->nrPreviewSession=snapshot.sessionId;
+    impl_->nrPreviewRevision=revision;
+    emit nrLabPreviewChanged();
+    return true;
+}
+
+QString QmlPlayerBridge::nrModelLabStatus(int modelNumber) const {
+    if (modelNumber != 1 && modelNumber != 2) return {};
+    const auto model = static_cast<ngx::NrWeightModel>(modelNumber);
+    const auto current = settings();
+    const auto& snapshot = impl_->snapshot;
+    if (impl_->nrPreviewRevision && snapshot.applied.revision!=impl_->nrPreviewRevision)
+        return tr("Preparing comparison image");
+    if (impl_->nrPreviewMode==1) return tr("Quick preview: one NR layer");
+    if (impl_->nrPreviewMode==2) return tr("Comparing with the previous weight recipe");
+    if (impl_->nrPreviewMode==3) return tr("Comparing with the original image");
+    if (current.nrModelLab.active(model).empty()) return tr("Using original weights");
+    if (!snapshot.running || !(current.selectedNrLabModels() & modelNumber)) return tr("Recipe saved. Waiting for this model to run.");
+    if ((snapshot.nrModelLabModels & modelNumber) && engine::NrModelLabSettings::sameValues(
+            snapshot.applied.nrModelLab.active(model), current.nrModelLab.active(model))) return tr("Inference used these weights");
+    if (!snapshot.applying && !snapshot.backendWarning.empty()) return uiText(snapshot.backendWarning);
+    return tr("Waiting for the new weights to take effect");
+}
+
 QString QmlPlayerBridge::nrAutoSelectionReason(int index) const {
     const auto cap=effectCapabilities().value("nrAuto").toMap();
     if(!cap.value("available").toBool())return cap.value("reason").toString();
     const auto& s=settings();const auto& snapshot=impl_->snapshot;
     int first=-1;unsigned count=0;bool temporal=false,otherAuto=false;
     for(uint32_t i=0;i<impl_->chain.nodeCount;++i){const auto& node=impl_->chain.nodes[i];
-        if(node.type!=engine::EffectType::NrEnhance)continue;
+        if(node.type!=engine::EffectType::NrEnhance||node.nr.residualStack)continue;
         if(first<0)first=int(i);
         ++count;temporal|=node.enabled&&(node.nr.residual.correction.enabled?
             node.nr.residual.correction.usesHistory():node.nr.temporal);
         otherAuto|=int(i)!=index&&node.enabled&&node.nr.sizePolicy==pipeline::NrSizePolicy::Auto;
     }
-    if(first!=index||count>2||otherAuto)return tr("自动 NR 仅支持一至两层列表的第一层");
+    if(first!=index||count>2||otherAuto)return tr("Auto NR supports the first layer of a one- or two-layer list");
     if(impl_->chain.mode!=engine::ChainMode::List||engine::currentNrRuntime(s.nrRuntime)!=engine::NrRuntime::Ampere||s.sr||s.multiplier>1||temporal||
        s.nrHoldStrength>0||s.color.enabled||s.additionalColorCount||s.videoDenoiseEnabled||s.antiAlias.enabled||s.additionalAntiAliasCount||s.beautyEnabled()||s.videoHdr.enabled||
        s.opticalFlowBackend!=engine::OpticalFlowBackend::Nvidia||s.nrMotion!=engine::MotionSource::OpticalFlow||snapshot.capture||snapshot.image||snapshot.sourceHdr||
        (snapshot.sourceWidth&& (snapshot.sourceWidth!=1920||snapshot.sourceHeight!=1080)))
-        return tr("需 1080p SDR 文件、SF 和 NVIDIA 光流；关闭超分、补帧、抗闪烁、调色、美颜及 HDR");
+        return tr("Requires a 1080p SDR file, SF and NVIDIA optical flow; turn off upscaling, frame generation, anti-flicker, grading, beauty and HDR");
     return {};
 }
 
@@ -103,7 +483,25 @@ bool QmlPlayerBridge::setNrLayerParameter(int index,const QString& key,double va
         emit settingsChanged();emitChainChanged();return accepted;
     }
     auto& node=impl_->chain.nodes[index];const auto before=node;auto& n=node.nr;const bool wasValid=chainValid();
-    if(key=="intensity")n.model.intensity=float(value);
+    // A residual layer resets its own controls and stays a residual layer.
+    if(key=="resetStack"&&value==1&&n.residualStack){n.stackStrength=1;n.stackLimit=0;n.stackDetail=0;n.residual={};}
+    else if(key.startsWith(QLatin1String("fine."))) {
+        auto& fine = n.residual.fineTune;
+        const auto name = key.mid(5);
+        if (name == QLatin1String("enabled") && (value == 0 || value == 1)) fine.enabled = value != 0;
+        else if (name == QLatin1String("reset") && value == 1) fine = {};
+        else {
+            const auto field = std::ranges::find_if(kFineTuneControls, [&](const auto& f) { return name == QLatin1String(f.key); });
+            if (field == std::end(kFineTuneControls)) return false;
+            fine.*(field->member) = float(value);
+        }
+        if (!fine.valid()) { node = before; return false; }
+    }
+    else if(key=="residualStack"&&(value==0||value==1))n.residualStack=value!=0;
+    else if(key=="stackStrength"&&value>=0&&value<=1)n.stackStrength=float(value);
+    else if(key=="stackLimit"&&value>=0&&value<=1)n.stackLimit=float(value);
+    else if(key=="stackDetail"&&value>=0&&value<=1)n.stackDetail=float(value);
+    else if(key=="intensity")n.model.intensity=float(value);
     else if(key=="tone")n.model.tone=float(value);
     else if(key=="structure")n.model.structure=float(value);
     else if(key=="skin")n.model.skin=float(value);
@@ -139,6 +537,8 @@ bool QmlPlayerBridge::setNrLayerParameter(int index,const QString& key,double va
         else if(key=="autoMask"&&value<=1)n.model.autoMask=int(value);
         else if(key=="uiCorrection"&&value<=1)n.model.uiCorrection=int(value);
         else if(key=="performance"&&value<=1&&engine::nrUsesPerformanceModel(n.runtime))n.model.performance=value!=0;
+        else if(key=="hdrHighlightProtection" && value<=1 && !n.residualStack && n.runtime!=engine::NrRuntime::LmxxfAmd)
+            n.model.hdrHighlightProtection=value!=0;
         else if(key=="temporal"&&value<=1)n.temporal=value!=0;
         else if(key=="correctionEnabled"&&value<=1)n.residual.correction.enabled=value!=0;
         else if(key=="correctionAuto"&&value<=1)n.residual.correction.automatic=value!=0;
@@ -232,13 +632,13 @@ void QmlPlayerBridge::emitParameterChanged(void (QmlPlayerBridge::*group)(), boo
 bool QmlPlayerBridge::chainValid() const { return impl_->validation.accepted; }
 int QmlPlayerBridge::nodeMode() const { return impl_->chain.mode == engine::ChainMode::Node ? 1 : 0; }
 void QmlPlayerBridge::setNodeMode(int mode) {
-    if (mode < 0 || mode > 1) { emit notice(tr("无效编辑模式"), true); return; }
+    if (mode < 0 || mode > 1) { emit notice(tr("Invalid edit mode"), true); return; }
     const auto want = mode ? engine::ChainMode::Node : engine::ChainMode::List;
     if (impl_->chain.mode == want) return;
     const auto previousSession = impl_->currentSession();
     auto candidate = previousSession;
     const bool freshNode = want == engine::ChainMode::Node && !candidate.initialized[size_t(want)];
-    if (!candidate.select(want)) { emit notice(tr("模式配置无效，未切换"), true); return; }
+    if (!candidate.select(want)) { emit notice(tr("Invalid mode configuration; not switched"), true); return; }
     if (freshNode) {
         // The first visit to the node editor starts from an empty graph (input
         // straight to output), not a copy of the list's effects.
@@ -255,15 +655,15 @@ void QmlPlayerBridge::setNodeMode(int mode) {
     auto& configuration = candidate.configurations[size_t(want)];
     disableUnavailableEffects(configuration);
     configuration.apply(next);
-    if (!next.validate().empty()) { emit notice(tr("模式参数无效，未切换"), true); return; }
+    if (!next.validate().empty()) { emit notice(tr("Invalid mode settings; not switched"), true); return; }
     // Save before changing the live mode; an unwritable/corrupt file cannot
     // silently discard the configuration the user is about to leave.
     if (!impl_->facade.saveChainSession(candidate)) { emit notice(uiText(impl_->facade.error()), true); return; }
     if (!impl_->facade.applySettings(next,engine::runtimeOrder(configuration.chain))) {
         impl_->facade.setPending(previousSettings);
         if (!impl_->facade.saveChainSession(previousSession))
-            emit notice(tr("引擎拒绝切换，存档回退失败：") + uiText(impl_->facade.error()), true);
-        emit notice(tr("引擎未接受模式设置，当前配置不变"), true); return;
+            emit notice(tr("The engine refused the switch and the saved state could not be restored: ") + uiText(impl_->facade.error()), true);
+        emit notice(tr("The engine did not accept the mode; current configuration unchanged"), true); return;
     }
     impl_->session = impl_->savedSession = candidate;
     impl_->restoreConfiguration(configuration);
@@ -325,7 +725,7 @@ QString QmlPlayerBridge::currentPresetName() const {
     });
     if(exact!=entries.end())return utf8Of(exact->name);
     for(const auto& e:entries)if(match(e))return utf8Of(e.name);
-    return tr("自定义");
+    return tr("Custom");
 }
 
 QVariantList QmlPlayerBridge::audioTracks() const {
@@ -339,7 +739,7 @@ QVariantList QmlPlayerBridge::audioTracks() const {
         if (!track.codec.empty()) parts << utf8Of(track.codec);
         QVariantMap item;
         item["index"] = track.streamIndex;
-        item["label"] = parts.isEmpty() ? tr("音轨 %1").arg(track.streamIndex) : parts.join(QStringLiteral(" · "));
+        item["label"] = parts.isEmpty() ? tr("Audio track %1").arg(track.streamIndex) : parts.join(QStringLiteral(" · "));
         item["channels"] = int(track.channels);
         out << item;
     }
@@ -366,7 +766,7 @@ QString QmlPlayerBridge::captureSessionSummary() const {
     if (!formatLabel.isEmpty()) parts << formatLabel.section(QStringLiteral(" · "), 0, 1);
     else if (!session.formatKey.empty()) parts << utf8Of(session.formatKey);
     if (formatLabel.isEmpty() && session.fps > 0.01) parts << QStringLiteral("%1 fps").arg(session.fps, 0, 'f', 2);
-    if (!session.presetName.empty()) parts << tr("预设「%1」").arg(utf8Of(session.presetName));
+    if (!session.presetName.empty()) parts << tr("Preset \"%1\"").arg(utf8Of(session.presetName));
     return parts.join(QStringLiteral(" · "));
 }
 
@@ -377,7 +777,7 @@ void QmlPlayerBridge::resumeCaptureSession(bool startupFullscreen) {
     // "Continue": the remembered device, format, audio and colour, re-checked
     // against what the machine reports now; nothing else is picked for the user.
     impl_->capturePrefs = ui::CapturePreferenceStore(impl_->dataDir).load();
-    if (impl_->capturePrefs.videoPath.empty()) { emit notice(tr("还没有采集记录"), true); return; }
+    if (impl_->capturePrefs.videoPath.empty()) { emit notice(tr("No capture history yet"), true); return; }
     impl_->captureDevice = impl_->capturePrefs.videoPath;
     impl_->captureColor = impl_->capturePrefs.colorForDevice(impl_->captureDevice);
     queryCapture(2, impl_->captureDevice, startupFullscreen);
@@ -390,7 +790,7 @@ QString QmlPlayerBridge::videoHdrStatus() const { return uiText(impl_->snapshot.
 // The validator is the authority: an edit that would put frame generation or
 // RTX Video HDR where the pipeline cannot honour them is refused with a reason,
 // not silently dropped.
-int QmlPlayerBridge::addEffect(const QString& type) {
+int QmlPlayerBridge::addEffect(const QString& type, bool residualStack) {
     // The generic list entry means "add an available FG stage". A saved,
     // disabled NVIDIA choice must not make FSR/XeSS impossible to add on AMD.
     if(type==QLatin1String("frame-generation")&&
@@ -401,38 +801,54 @@ int QmlPlayerBridge::addEffect(const QString& type) {
         }
     }
     const auto cap = effectAvailability(type);
-    if (!cap.value("available").toBool()) { emit notice(cap.value("reason").toString(), true); return -1; }
+    if (!cap.value("available").toBool()) {
+        if (type == QLatin1String("rife-fg") && effectCapabilities().value(QStringLiteral("rife")).toMap().value("downloadable").toBool()) {
+            downloadRife();
+            return -1;
+        }
+        if (type == QLatin1String("anr-fg") && effectCapabilities().value(QStringLiteral("anr")).toMap().value("downloadable").toBool()) {
+            downloadAnr();
+            return -1;
+        }
+        emit notice(cap.value("reason").toString(), true);
+        return -1;
+    }
     const bool fgType=type==QLatin1String("dlss-fg")||type==QLatin1String("xess-fg")||
-        type==QLatin1String("fsr3-fg")||type==QLatin1String("fsr4-fg")||type==QLatin1String("vfg-fg")||type==QLatin1String("anr-fg")||type==QLatin1String("amdfrc-fg")||type==QLatin1String("rife-fg");
-    const auto fgBackend=type==QLatin1String("rife-fg")?engine::FrameGenerationBackend::Rife:type==QLatin1String("amdfrc-fg")?engine::FrameGenerationBackend::AmdFrc:type==QLatin1String("anr-fg")?engine::FrameGenerationBackend::Anr:type==QLatin1String("vfg-fg")?engine::FrameGenerationBackend::Vfg:type==QLatin1String("fsr4-fg")?engine::FrameGenerationBackend::Fsr4:
+        type==QLatin1String("fsr3-fg")||type==QLatin1String("fsr4-fg")||type==QLatin1String("vfg-fg")||type==QLatin1String("amdvfg-fg")||type==QLatin1String("anr-fg")||type==QLatin1String("amdfrc-fg")||type==QLatin1String("rife-fg");
+    const auto fgBackend=type==QLatin1String("rife-fg")?engine::FrameGenerationBackend::Rife:type==QLatin1String("amdfrc-fg")?engine::FrameGenerationBackend::AmdFrc:type==QLatin1String("anr-fg")?engine::FrameGenerationBackend::Anr:(type==QLatin1String("vfg-fg")||type==QLatin1String("amdvfg-fg"))?engine::FrameGenerationBackend::Vfg:type==QLatin1String("fsr4-fg")?engine::FrameGenerationBackend::Fsr4:
         type==QLatin1String("fsr3-fg")?engine::FrameGenerationBackend::Fsr:
         type==QLatin1String("xess-fg")?engine::FrameGenerationBackend::XeSS:engine::FrameGenerationBackend::Dlss;
     const auto fgCeiling=engine::twoXFrameGeneration(fgBackend)?2u:fgBackend==engine::FrameGenerationBackend::Rife?3u:
-        fgBackend==engine::FrameGenerationBackend::XeSS?uint32_t(xessCeiling(impl_->snapshot)):fgBackend==engine::FrameGenerationBackend::Vfg?8u:6u;
-    if(fgType&&fgBackend==engine::FrameGenerationBackend::Vfg&&(!vfgHardwarePossible()||!pipeline::VfgBackend::runtimeAvailable(runtime::localRuntimeDirectory().wstring()))){
-        emit notice(!vfgHardwarePossible()?tr("VFG 需要 NVIDIA RTX 30 / 40 / 50（30 系为实验兼容）"):tr("未找到 VFG 运行组件，请在组件页核对路径"),true);return -1;
-    }
+        fgBackend==engine::FrameGenerationBackend::XeSS?uint32_t(xessCeiling(impl_->snapshot)):(fgBackend==engine::FrameGenerationBackend::Vfg||fgBackend==engine::FrameGenerationBackend::AmdVfg)?8u:6u;
     if (impl_->chain.mode == engine::ChainMode::Node) {
         const bool fg = fgType;
         const engine::EffectInfo* info = nullptr;
         for (const auto& item : engine::effectCatalog())
             if ((fg && item.type == engine::EffectType::FrameGeneration) || utf8Of(item.id) == type) info = &item;
         if (!info || info->hidden) {
-            emit notice(tr("节点模式不支持该效果类型"), true); return -1;
+            emit notice(tr("Node mode does not support this effect type"), true); return -1;
         }
         auto& c = impl_->chain;
         auto before = std::make_unique<engine::EffectChain>(c);
         const auto oldLayout = impl_->layout; const auto previous = impl_->facade.pendingSettings();
         const auto oldGlobals = impl_->draftGlobals;
         auto pending = settings();
-        if (fg){pending.frameGenerationBackend=fgBackend;c.fgMultiplier=normalizeFgMultiplier(c.fgMultiplier,fgBackend,fgCeiling);}
+        if (fg){
+            pending.frameGenerationBackend=fgBackend;
+            if (fgBackend == engine::FrameGenerationBackend::Vfg && primaryGpuVendor() == 0x1002u) {
+                pending.vfgPerfOptimized = true;
+                if (pending.vfgQuality != 1u && pending.vfgQuality != 2u)
+                    pending.vfgQuality = 2u;
+            }
+            c.fgMultiplier=normalizeFgMultiplier(c.fgMultiplier,fgBackend,fgCeiling);
+        }
         int index = -1;
         if (fg) for (uint32_t i = 0; i < c.nodeCount; ++i)
             if (c.nodes[i].type == engine::EffectType::FrameGeneration) index = int(i);
         if (index < 0) {
             if (c.nodeCount >= engine::kMaxChainNodes || c.countOf(info->type) >= info->maxInstances ||
                 impl_->layout.nextId == std::numeric_limits<uint32_t>::max()) {
-                emit notice(tr("该类型节点已达上限（含禁用和未连接节点）"), true); return -1;
+                emit notice(tr("This node type has reached its limit (including disabled and unconnected nodes)"), true); return -1;
             }
             index = int(c.nodeCount++);
             auto& node = c.nodes[index]; node = engine::ChainNode{}; node.type = info->type;
@@ -440,6 +856,7 @@ int QmlPlayerBridge::addEffect(const QString& type) {
             node.viewX = float(index % 4) * 260; node.viewY = float(index / 4) * 300;
             if (info->type == engine::EffectType::NrEnhance) {
                 node.nr.runtime = previous.nrRuntime; node.nr.lowLatencyPairing = previous.lowLatency;
+                node.nr.residualStack = residualStack;
             }
             const uint32_t id = impl_->layout.nextId++; impl_->layout.ids[index] = id; impl_->layout.next[index] = 0;
             auto projected = std::make_unique<engine::EffectChain>();
@@ -488,7 +905,7 @@ int QmlPlayerBridge::addEffect(const QString& type) {
         int slot=-1;
         for(uint32_t i=0;i<c.nodeCount;++i)if(c.nodes[i].type==engine::EffectType::FrameGeneration)slot=int(i);
         if(slot<0) {
-            if(c.nodeCount>=engine::kMaxChainNodes){emit notice(tr("效果链已满"),true);return -1;}
+            if(c.nodeCount>=engine::kMaxChainNodes){emit notice(tr("The effect chain is full"),true);return -1;}
             slot=int(c.nodeCount++);c.nodes[slot]={};c.nodes[slot].type=engine::EffectType::FrameGeneration;
             c.nodes[slot].viewX=float(slot%4)*260;c.nodes[slot].viewY=float(slot/4)*300;
         }
@@ -496,12 +913,17 @@ int QmlPlayerBridge::addEffect(const QString& type) {
         c.fgMultiplier=normalizeFgMultiplier(c.fgMultiplier,fgBackend,fgCeiling);
         auto next=previous;engine::fromChain(c,next);
         next.frameGenerationBackend=fgBackend;
+        if (fgBackend == engine::FrameGenerationBackend::Vfg && primaryGpuVendor() == 0x1002u) {
+            next.vfgPerfOptimized = true;
+            if (next.vfgQuality != 1u && next.vfgQuality != 2u)
+                next.vfgQuality = 2u;
+        }
         impl_->validation=engine::validateChain(c);
         if(!impl_->validation.accepted||!next.validate().empty()||
            !unavailableEffects(next).isEmpty()||
            !impl_->facade.applySettings(next,engine::runtimeOrder(c))) {
             c=before;impl_->facade.setPending(previous);impl_->validation=engine::validateChain(c);
-            emit notice(tr("补帧选择未被接受，保留原设置；请检查倍率和后端能力"),true);return -1;
+            emit notice(tr("The frame generation choice was not accepted; previous setting kept. Check the multiplier and backend capability"),true);return -1;
         }
         impl_->options=engine::PlayerOptions::from(next,engine::runtimeOrder(c));
         emit settingsChanged();emitChainChanged();return slot;
@@ -515,13 +937,13 @@ int QmlPlayerBridge::addEffect(const QString& type) {
             break;
         }
     }
-    if (!found) { emit notice(tr("未知的效果: %1").arg(type), true); return -1; }
+    if (!found) { emit notice(tr("Unknown effect: %1").arg(type), true); return -1; }
 
     auto& c = impl_->chain;
-    if (c.nodeCount >= engine::kMaxChainNodes) { emit notice(tr("效果链已满"), true); return -1; }
+    if (c.nodeCount >= engine::kMaxChainNodes) { emit notice(tr("The effect chain is full"), true); return -1; }
     const auto& info = engine::effectInfo(wanted);
     if (c.countOf(wanted) >= info.maxInstances) {
-        emit notice(tr("%1 最多 %2 个").arg(uiText(info.label)).arg(info.maxInstances), true);
+        emit notice(tr("At most %2 × %1").arg(uiText(info.label)).arg(info.maxInstances), true);
         return -1;
     }
 
@@ -556,6 +978,7 @@ int QmlPlayerBridge::addEffect(const QString& type) {
     if(wanted==engine::EffectType::NrEnhance){
         c.nodes[insertAt].nr.runtime=settings().nrRuntime;
         c.nodes[insertAt].nr.lowLatencyPairing=settings().lowLatency;
+        c.nodes[insertAt].nr.residualStack=residualStack;
         impl_->selectedNr=int(insertAt);
     }
     // A new node lands below the others in node mode, in a stable column.
@@ -618,6 +1041,7 @@ bool QmlPlayerBridge::resetNode(uint id) {
     const int index = nodeIndexForId(id);
     if (index < 0) return false;
     auto& node = impl_->chain.nodes[index];
+    if(node.type==engine::EffectType::NrEnhance&&node.nr.residualStack)return setNrLayerParameter(index,"resetStack",1);
     const auto before = node; const auto multiplier = impl_->chain.fgMultiplier;
     const auto strict = impl_->chain.fgStrictAdmission;
     const auto previous = impl_->facade.pendingSettings();
@@ -634,6 +1058,9 @@ bool QmlPlayerBridge::resetNode(uint id) {
         impl_->draftGlobals.videoSrQuality = defaults.videoSrQuality;
         impl_->draftGlobals.dlssSrModel = defaults.dlssSrModel;
         impl_->draftGlobals.fsrSrSharpness=defaults.fsrSrSharpness;
+        impl_->draftGlobals.fsrSrVersion=defaults.fsrSrVersion;
+        impl_->draftGlobals.vsrStrength=defaults.vsrStrength;
+        impl_->draftGlobals.nisSharpness=defaults.nisSharpness;
         impl_->draftGlobals.srPrescale = defaults.srPrescale;
         impl_->draftGlobals.srOutput = defaults.srOutput;
         impl_->draftGlobals.smartSr = defaults.smartSr;
@@ -707,8 +1134,11 @@ int QmlPlayerBridge::duplicateNrLayer(int index){
 bool QmlPlayerBridge::removeEffect(int index) {
     auto& c = impl_->chain;
     if (index < 0 || uint32_t(index) >= c.nodeCount) return false;
+    if(nrStackDependsOn(c,index)){
+        emit notice(uiText("An active NR inference layer is required before the residual layer"),true);return false;
+    }
     const auto& info = engine::effectInfo(c.nodes[index].type);
-    if (info.mustBeLast) { emit notice(tr("补帧固定为最后一步，不能删除"), true); return false; }
+    if (info.mustBeLast) { emit notice(tr("Frame generation is fixed as the last step and cannot be deleted"), true); return false; }
     const auto before=c; const int selected=impl_->selectedNr,colourSelected=impl_->selectedColour;
     const auto previousLayout = impl_->layout;
     if (c.mode == engine::ChainMode::Node) {
@@ -744,7 +1174,7 @@ bool QmlPlayerBridge::moveEffect(int from, int to) {
     // engine refuses them too so a script cannot route around the UI.
     if (engine::effectInfo(c.nodes[from].type).mustBeLast ||
         engine::effectInfo(c.nodes[to].type).mustBeLast) {
-        emit notice(tr("补帧固定为最后一步，不能拖动"), true);
+        emit notice(tr("Frame generation is fixed as the last step and cannot be dragged"), true);
         return false;
     }
     const auto before = c;
@@ -778,6 +1208,9 @@ bool QmlPlayerBridge::setEffectEnabled(int index, bool enabled) {
     auto& c = impl_->chain;
     if (index < 0 || uint32_t(index) >= c.nodeCount) return false;
     if (c.nodes[index].enabled == enabled) return true;
+    if(!enabled&&nrStackDependsOn(c,index)){
+        emit notice(uiText("An active NR inference layer is required before the residual layer"),true);return false;
+    }
     c.nodes[index].enabled = enabled;
     if(!impl_->revalidate(true)){
         const auto error=impl_->validation.message;c.nodes[index].enabled=!enabled;
@@ -907,7 +1340,7 @@ bool QmlPlayerBridge::applyPresetIndex(int index) {
     if (index < 0 || size_t(index) >= impl_->facade.presets().entries().size()) return false;
     const auto mode = impl_->chain.mode;
     const auto& entry = impl_->facade.presets().entries()[size_t(index)];
-    if (entry.kind != mode) { emit notice(tr("请先切换到预设对应的编辑模式"), true); return false; }
+    if (entry.kind != mode) { emit notice(tr("Switch to the edit mode the preset belongs to first"), true); return false; }
     const auto previous = impl_->facade.pendingSettings();
     const auto oldGlobals = impl_->draftGlobals;
     auto nextGlobals = oldGlobals;
@@ -941,7 +1374,7 @@ bool QmlPlayerBridge::applyPresetIndex(int index) {
     if (!validation.accepted) { emit notice(uiText(validation.message), true); return false; }
     if (const auto error = settings.validate(); !error.empty()) {
         veyra::log::error("qml-preset", error);
-        emit notice(tr("预设参数无效，已保留原状态"), true); return false;
+        emit notice(tr("Invalid preset settings; previous state kept"), true); return false;
     }
     // Partial presets do not change the current editing target. Colour-only
     // insertion/removal can shift NR indices, so retain the instance ordinal.
@@ -966,6 +1399,8 @@ bool QmlPlayerBridge::applyPresetIndex(int index) {
         impl_->draftGlobals = nextGlobals;
         engine::ChainGlobalSettings::capture(previous).apply(settings);
     }
+    const bool clearSmooth = settings.fgSmooth && settings.content != engine::ContentRate::Capture60To30;
+    if (clearSmooth) settings.fgSmooth = false;
     impl_->facade.setPending(settings);
     if (!impl_->revalidate(true, &previous)) {
         const auto error = impl_->validation.message; impl_->chain = *oldChain; impl_->layout = oldLayout;
@@ -976,29 +1411,185 @@ bool QmlPlayerBridge::applyPresetIndex(int index) {
     impl_->selectedNr = selectedNr;
     impl_->selectedColour = selectedColour;
     impl_->lastAppliedPresetName=entry.name;
+    bool prefsDirty = false;
     if (entry.flow && (entry.contents & engine::presetContentMask(engine::PresetContent::Flow))) {
         impl_->prefs[QStringLiteral("contentRate")] = int(this->settings().content);
-        if (!impl_->savePrefs()) veyra::log::warn("ui-prefs", "preset content cadence not saved");
+        prefsDirty = true;
+    }
+    if (clearSmooth) {
+        impl_->prefs[QStringLiteral("fgSmooth")] = false;
+        prefsDirty = true;
+    }
+    if (prefsDirty && !impl_->savePrefs()) veyra::log::warn("ui-prefs", "preset content cadence not saved");
+    if (!impl_->restoringSourcePreset && impl_->prefBool("sourcePresetMemory", false)) {
+        const QString kind = sourceKind();
+        if (!kind.isEmpty()) {
+            auto map = impl_->prefs.value(QStringLiteral("sourcePresets")).toMap();
+            map[kind] = QStringLiteral("preset:") + utf8Of(entry.name);
+            impl_->prefs[QStringLiteral("sourcePresets")] = map;
+            impl_->prefsSaveTimer->start();
+        }
     }
     emit settingsChanged();
     emitChainChanged();
     return true;
 }
 
+QVariantList QmlPlayerBridge::scenarioPresets() const {
+    return {
+        QVariantMap{{"id", "pure"}, {"label", tr("Pure Original")}, {"note", tr("Zero processing passthrough with minimum latency — ideal as a clean baseline")}},
+        QVariantMap{{"id", "console30"}, {"label", tr("Console 30 fps → Smooth 60 fps")}, {"note", tr("Best for PS5 / Switch / Xbox: fixed 60→30 dedup + 2X FG + crosshair protection")}},
+        QVariantMap{{"id", "consoleRemaster"}, {"label", tr("Console HD Remaster")}, {"note", tr("Balanced visuals & fluidity: 4K SR + 1 Performance NR layer + 2X FG")}},
+        QVariantMap{{"id", "cinema"}, {"label", tr("Movie / Anime Visual Polish")}, {"note", tr("Great for 24/30 fps movies & anime: 4K SR + 1 NR layer + gentle anti-flicker")}},
+        QVariantMap{{"id", "esports"}, {"label", tr("Low-Latency Competitive Capture")}, {"note", tr("No FG, zero motion trails: light SR + low-latency queue for snappiest response")}},
+        QVariantMap{{"id", "efficient"}, {"label", tr("Mid-Range GPU / Laptop Saver")}, {"note", tr("Light 2K SR + Performance NR + 2X light FG + Fast scaling")}}
+    };
+}
+
+bool QmlPlayerBridge::applyScenarioPreset(const QString& id) {
+    if (impl_->chain.mode == engine::ChainMode::Node) setNodeMode(0);
+    const auto caps = effectCapabilities();
+    const auto capOk = [&](const char* key) { return caps.value(QLatin1String(key)).toMap().value(QStringLiteral("available")).toBool(); };
+    const auto bestFg = [&]() -> std::optional<engine::FrameGenerationBackend> {
+        if (capOk("vfg")) return engine::FrameGenerationBackend::Vfg;
+        if (capOk("dlss")) return engine::FrameGenerationBackend::Dlss;
+        if (capOk("fsr4")) return engine::FrameGenerationBackend::Fsr4;
+        if (capOk("fsr3")) return engine::FrameGenerationBackend::Fsr;
+        if (capOk("amdfrc")) return engine::FrameGenerationBackend::AmdFrc;
+        if (capOk("xess")) return engine::FrameGenerationBackend::XeSS;
+        return std::nullopt;
+    };
+    const auto bestNr = [&]() -> std::optional<engine::NrRuntime> {
+        if (capOk("nr2")) return engine::NrRuntime::Ampere;
+        if (capOk("nr3")) return engine::NrRuntime::NvidiaOriginal;
+        if (capOk("nr4")) return engine::NrRuntime::LmxxfAmd;
+        return std::nullopt;
+    };
+    const uint32_t bestSr = capOk("sr") && primaryGpuVendor() == 0x10de
+        ? engine::kDefaultVideoSrQuality
+        : engine::kVideoSrFsr;
+    const auto previous = impl_->facade.pendingSettings();
+    auto s = previous;
+    s.nr = false; s.sr = false; s.multiplier = 1;
+    s.videoHdr.enabled = false; s.color.enabled = false;
+    s.videoDenoiseEnabled = false; s.antiAlias.enabled = false;
+    s.nrLayerCount = 0; s.nrHoldStrength = 0.0f; s.nrReuse = engine::NrReuseMode::Off;
+    s.lowLatency = false; s.smartSr = false; s.dualSrEnabled = false;
+    s.srTarget = pipeline::SrTarget::Uhd4K;
+    s.videoSrQuality = bestSr;
+    s.hudProtect = engine::HudProtectMode::Off;
+    s.content = engine::ContentRate::Transport;
+
+    QString title;
+    bool nrPerf = true;
+    engine::NrAntiFlicker nrFlicker = engine::NrAntiFlicker::Off;
+    bool wantLowQueue = false;
+    bool wantFastPresent = false;
+
+    if (id == QLatin1String("pure")) {
+        title = tr("Pure Original");
+    } else if (id == QLatin1String("console30")) {
+        title = tr("Console 30 fps → Smooth 60 fps");
+        s.content = engine::ContentRate::Capture60To30Original;
+        s.hudProtect = engine::HudProtectMode::Center;
+        if (const auto fg = bestFg()) {
+            s.frameGenerationBackend = *fg;
+            s.multiplier = 2;
+            if (*fg == engine::FrameGenerationBackend::Vfg) s.vfgQuality = 2;
+        }
+    } else if (id == QLatin1String("consoleRemaster")) {
+        title = tr("Console HD Remaster");
+        s.sr = capOk("sr");
+        if (const auto nr = bestNr()) { s.nr = true; s.nrRuntime = *nr; nrPerf = true; }
+        if (const auto fg = bestFg()) {
+            s.frameGenerationBackend = *fg;
+            s.multiplier = 2;
+            if (*fg == engine::FrameGenerationBackend::Vfg) s.vfgQuality = 1;
+        }
+    } else if (id == QLatin1String("cinema")) {
+        title = tr("Movie / Anime Visual Polish");
+        s.sr = capOk("sr");
+        if (const auto nr = bestNr()) { s.nr = true; s.nrRuntime = *nr; nrPerf = false; nrFlicker = engine::NrAntiFlicker::Flow; }
+    } else if (id == QLatin1String("esports")) {
+        title = tr("Low-Latency Competitive Capture");
+        s.sr = capOk("sr");
+        s.lowLatency = true;
+        wantLowQueue = true;
+    } else if (id == QLatin1String("efficient")) {
+        title = tr("Mid-Range GPU / Laptop Saver");
+        s.sr = capOk("sr");
+        s.srTarget = pipeline::SrTarget::Qhd;
+        if (const auto nr = bestNr()) { s.nr = true; s.nrRuntime = *nr; nrPerf = true; }
+        if (const auto fg = bestFg()) {
+            s.frameGenerationBackend = *fg;
+            s.multiplier = 2;
+            if (*fg == engine::FrameGenerationBackend::Vfg) s.vfgQuality = 0;
+        }
+        s.amdFlowHalfResolution = true;
+        wantFastPresent = true;
+    } else {
+        return false;
+    }
+
+    auto candidate = engine::toChain(s);
+    for (uint32_t i = 0; i < candidate.nodeCount; ++i) {
+        if (candidate.nodes[i].type == engine::EffectType::NrEnhance) {
+            candidate.nodes[i].nr.model.performance = nrPerf;
+            candidate.nodes[i].nr.antiFlicker = nrFlicker;
+            candidate.nodes[i].nr.temporal = nrFlicker != engine::NrAntiFlicker::Off;
+        }
+    }
+    engine::fromChain(candidate, s);
+    const bool clearSmooth = s.fgSmooth && s.content != engine::ContentRate::Capture60To30;
+    if (clearSmooth) s.fgSmooth = false;
+    auto oldChain = std::make_unique<engine::EffectChain>(impl_->chain);
+    impl_->chain = candidate;
+    impl_->facade.setPending(s);
+    if (!impl_->revalidate(true, &previous)) {
+        const auto error = impl_->validation.message;
+        impl_->chain = *oldChain;
+        impl_->facade.setPending(previous);
+        impl_->revalidate();
+        emit notice(uiText(error), true);
+        return false;
+    }
+    impl_->selectedNr = -1;
+    impl_->selectedColour = -1;
+    impl_->lastAppliedPresetName = wideOf(title);
+    impl_->prefs[QStringLiteral("contentRate")] = int(this->settings().content);
+    if (clearSmooth) impl_->prefs[QStringLiteral("fgSmooth")] = false;
+    impl_->prefs[QStringLiteral("hudProtect")] = int(this->settings().hudProtect);
+    if (wantLowQueue) setFgLowQueue(true);
+    if (wantFastPresent) setPreference(QStringLiteral("presentScaling"), QStringLiteral("fast"));
+    if (!impl_->restoringSourcePreset && impl_->prefBool("sourcePresetMemory", false)) {
+        const QString kind = sourceKind();
+        if (!kind.isEmpty()) {
+            auto map = impl_->prefs.value(QStringLiteral("sourcePresets")).toMap();
+            map[kind] = QStringLiteral("scenario:") + id;
+            impl_->prefs[QStringLiteral("sourcePresets")] = map;
+        }
+    }
+    impl_->prefsSaveTimer->start();
+    emit settingsChanged();
+    emitChainChanged();
+    emit notice(tr("Applied scenario '%1'").arg(title), false);
+    return true;
+}
+
 void QmlPlayerBridge::enqueueExportFile(const QString& input,const QString& output) {
-    if(!QFileInfo(input).isFile()){emit notice(tr("队列输入文件不存在"),true);return;}
+    if(!QFileInfo(input).isFile()){emit notice(tr("The queued input file does not exist"),true);return;}
     impl_->exportQueue.addFile(input,output);emit exportChanged();
 }
 void QmlPlayerBridge::addExportFiles(const QStringList& paths) {
     for(const auto& path:paths){const auto url=QUrl(path);const QString file=url.isLocalFile()?url.toLocalFile():path;
         if(QFileInfo(file).isFile())impl_->exportQueue.addFile(file);
-        else emit notice(tr("无法添加文件：%1").arg(file),true);
+        else emit notice(tr("Could not add file: %1").arg(file),true);
     }
     emit exportChanged();
 }
 void QmlPlayerBridge::addExportFilesDialog() {
-    addExportFiles(QFileDialog::getOpenFileNames(nullptr,tr("加入导出队列"),QString(),
-        tr("视频文件 (*.mp4 *.mkv *.mov *.avi *.webm *.ts *.m2ts);;所有文件 (*)")));
+    addExportFiles(QFileDialog::getOpenFileNames(nullptr,tr("Add to export queue"),QString(),
+        tr("Video files (*.mp4 *.mkv *.mov *.avi *.webm *.ts *.m2ts);;All files (*)")));
 }
 bool QmlPlayerBridge::selectExportPreset(int index) {
     if (index == -1) {
@@ -1014,9 +1605,9 @@ bool QmlPlayerBridge::selectExportPreset(int index) {
 }
 
 bool QmlPlayerBridge::savePresetAs(const QString& name, int contentsMask, bool nodeMode) {
-    if (name.isEmpty()) { emit notice(tr("预设需要一个名字"), true); return false; }
+    if (name.isEmpty()) { emit notice(tr("The preset needs a name"), true); return false; }
     if (nodeMode != (impl_->chain.mode == engine::ChainMode::Node)) {
-        emit notice(tr("请先切换到要保存的编辑模式"), true); return false;
+        emit notice(tr("Switch to the edit mode you want to save first"), true); return false;
     }
     engine::PresetEntry entry;
     entry.name = wideOf(name);
@@ -1044,14 +1635,14 @@ bool QmlPlayerBridge::savePresetAs(const QString& name, int contentsMask, bool n
     entry.flow = engine::PresetFlowSettings::capture(settings());
     const bool ok = impl_->facade.savePreset(entry, false);
     if (ok) emit presetsChanged();
-    else emit notice(tr("保存预设失败: %1").arg(uiText(impl_->facade.error())), true);
+    else emit notice(tr("Failed to save preset: %1").arg(uiText(impl_->facade.error())), true);
     return ok;
 }
 
 bool QmlPlayerBridge::deletePreset(int index) {
     if (index < 0 || size_t(index) >= impl_->facade.presets().entries().size()) return false;
     const auto& entry = impl_->facade.presets().entries()[size_t(index)];
-    if (entry.builtin) { emit notice(tr("内置预设不能删除，可以另存一份"), true); return false; }
+    if (entry.builtin) { emit notice(tr("Built-in presets cannot be deleted; you can save a copy"), true); return false; }
     const bool selected = impl_->exportPresetName == entry.name;
     const bool ok = impl_->facade.presets().erase(size_t(index));
     if (ok) {
@@ -1089,27 +1680,27 @@ QVariantList QmlPlayerBridge::presetSaveParts() const {
     QStringList chainParts;
     for (uint32_t i = 0; i < impl_->chain.nodeCount; ++i)
         chainParts << uiText(engine::effectInfo(impl_->chain.nodes[i].type).label);
-    add("chain", tr("效果链"),
-        chainParts.isEmpty() ? tr("空") : chainParts.join(QStringLiteral(" → ")),
+    add("chain", tr("Effect chain"),
+        chainParts.isEmpty() ? tr("Empty") : chainParts.join(QStringLiteral(" → ")),
         impl_->chain.nodeCount > 0);
-    add("color", tr("色彩"), s.color.enabled ? tr("已启用") : tr("未启用"), s.color.enabled);
-    add("fg", tr("补帧"),
-        s.multiplier > 1 ? QStringLiteral("%1X").arg(s.multiplier) : tr("关闭", "off"),
+    add("color", tr("Color"), s.color.enabled ? tr("Enabled") : tr("Not enabled"), s.color.enabled);
+    add("fg", tr("Frame Gen"),
+        s.multiplier > 1 ? QStringLiteral("%1X").arg(s.multiplier) : tr("Off", "off"),
         s.multiplier > 1);
-    add("audio", tr("声音"),
-        s.audioOffsetMs != 0 ? tr("偏移 %1 ms").arg(s.audioOffsetMs) : tr("默认"),
+    add("audio", tr("Audio"),
+        s.audioOffsetMs != 0 ? tr("Offset %1 ms").arg(s.audioOffsetMs) : tr("Default"),
         s.audioOffsetMs != 0);
-    const QStringList flowNames{QStringLiteral("NVIDIA NVOF"), tr("AMD 光流"), QStringLiteral("GPU DIS")};
-    const QStringList qualityNames{tr("性能"), tr("平衡"), tr("质量")};
+    const QStringList flowNames{QStringLiteral("NVIDIA NVOF"), tr("AMD optical flow"), QStringLiteral("GPU DIS")};
+    const QStringList qualityNames{tr("Performance"), tr("Balance"), tr("Quality")};
     const auto content=engine::currentContentRate(s.content);
-    const auto cadenceName=content==engine::ContentRate::Transport?tr("去重关闭"):
-        content==engine::ContentRate::Capture60To30?tr("60→30（兼容自动去重）"):
-        engine::isCaptureHalfRate(content)?QStringLiteral("60→30"):tr("自动去除");
+    const auto cadenceName=content==engine::ContentRate::Transport?tr("Duplicate removal off"):
+        content==engine::ContentRate::Capture60To30?tr("60→30 (Adaptive Dedup)"):
+        engine::isCaptureHalfRate(content)?QStringLiteral("60→30"):tr("Automatic removal");
     QString flowSummary = flowNames.value(int(s.opticalFlowBackend)) + QStringLiteral(" · ") +
         qualityNames.value(int(s.flow)) + QStringLiteral(" · ") + cadenceName;
     if (s.opticalFlowBackend == engine::OpticalFlowBackend::AmdFidelityFx && s.amdFlowHalfResolution)
-        flowSummary += QStringLiteral(" · ") + tr("半分辨率");
-    add("flow", tr("光流与去除重复帧"), flowSummary,
+        flowSummary += QStringLiteral(" · ") + tr("Half resolution");
+    add("flow", tr("Optical flow and duplicate removal"), flowSummary,
         engine::PresetFlowSettings::capture(s) != engine::PresetFlowSettings{});
     return out;
 }
@@ -1124,7 +1715,7 @@ bool QmlPlayerBridge::setDefaultPreset(int index) {
     const bool ok = index == -1 ? impl_->facade.presets().clearDefault()
                                 : impl_->facade.presets().setDefault(size_t(index));
     if (ok) emit presetsChanged();
-    else emit notice(tr("默认预设保存失败：") + uiText(impl_->facade.presets().error()), true);
+    else emit notice(tr("Could not save the default preset: ") + uiText(impl_->facade.presets().error()), true);
     return ok;
 }
 

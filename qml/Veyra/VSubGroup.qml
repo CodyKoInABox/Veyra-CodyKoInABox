@@ -2,11 +2,12 @@
 //
 // From pages.css .editor .sub: a slim rounded strip whose summary row shows the
 // group name, an item count on the right, and a chevron that flips when open.
-// The design uses one for each advanced group (模型参数 6 项, 增强变化量 5 项,
-// 实验 2 项).
+// The design uses one for each advanced group (6 model parameters, 5 enhancement variables,
+// Experiment 2).
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "Keyboard.js" as K
 
 Rectangle {
     id: sub
@@ -18,7 +19,7 @@ Rectangle {
 
     implicitHeight: header.implicitHeight + (expanded ? inner.implicitHeight + 8 : 0)
     radius: 9
-    color: Qt.rgba(1, 1, 1, 0.03)
+    color: Theme.tint(0.03)
     clip: true
     Behavior on implicitHeight {
         enabled: !sub.instantExpansion
@@ -52,7 +53,7 @@ Rectangle {
                 }
                 Text {
                     visible: sub.count > 0
-                    text: sub.count + qsTr(" 项")
+                    text: sub.count + qsTr(" items")
                     color: Theme.t3
                     font.family: Theme.fontUi
                     font.pixelSize: 11
@@ -65,7 +66,17 @@ Rectangle {
                 }
             }
             HoverHandler { cursorShape: Qt.PointingHandCursor }
-            TapHandler { gesturePolicy: TapHandler.WithinBounds; onTapped: sub.expanded = !sub.expanded }
+            function toggle() { sub.expanded = !sub.expanded }
+            TapHandler { gesturePolicy: TapHandler.WithinBounds; longPressThreshold: 0; onTapped: header.toggle() }
+            // Keyboard and screen readers, as VAccordion's header.
+            activeFocusOnTab: true
+            Accessible.role: Accessible.Button
+            Accessible.name: sub.label
+            Accessible.description: sub.expanded ? qsTr("Expanded") : qsTr("Collapsed")
+            Accessible.onPressAction: header.toggle()
+            Keys.onShortcutOverride: event => event.accepted = K.isActivateKey(event)
+            Keys.onPressed: event => K.activate(event, () => header.toggle())
+            VFocusRing { anchors.margins: 1; radius: 8 }
         }
 
         ColumnLayout {

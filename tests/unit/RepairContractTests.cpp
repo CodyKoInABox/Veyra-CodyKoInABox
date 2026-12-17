@@ -37,6 +37,7 @@ int thunkReplacementFunction(int value) { ++thunkHookCalls; return thunkOriginal
 #include "veyra/source/DolbyVision.h"
 #include "veyra/source/DolbyVisionRpu.h"
 #include "veyra/source/AudioInputRecovery.h"
+#include "veyra/engine/PreviewGpuCompletion.h"
 #include "veyra/engine/Subtitles.h"
 #include "veyra/engine/PresentationSettings.h"
 #include "veyra/engine/PresentationGeometry.h"
@@ -64,6 +65,10 @@ int main(){
         check(gfx::vrrLevel(state)==1,"non-VRR display remains unsupported");
         state.possible=true;
         check(gfx::vrrLevel(state)==3,"driver VRR possibility remains sufficient without generic caps");
+        state.possible=false;
+        state.inVrrMode=true;
+        check(gfx::vrrLevel(state)==3&&gfx::vrrPresentationAvailable(state),
+            "Monitor VRR mode without active flips keeps the unconfirmed status");
         state.enabled=true;
         check(gfx::vrrLevel(state)==4,"only real activity flags report VRR active");
         state={};
@@ -100,10 +105,37 @@ int main(){
             check(std::abs(size.first/size.second-ratio)<.00001,"forced display ratio shares preview transform");}
     }
     check(std::wstring_view(engine::ngxFailureHint(0xFFFFFFFFBAD00002ull)).find(L"驱动")!=std::wstring_view::npos,"signed NGX PlatformError reports actual driver/platform failure");
-    check(std::wstring_view(engine::ngxFailureHint(0xBAD00001)).find(L"不支持")!=std::wstring_view::npos,"NGX FeatureNotSupported has a distinct visible reason");
+    check(std::wstring_view(engine::ngxFailureHint(0xBAD00001)).find(L"Not supported")!=std::wstring_view::npos,"NGX FeatureNotSupported has a distinct visible reason");
     for(bool lowQueue:{false,true})for(bool fullscreen:{false,true})for(auto sync:{engine::DisplaySync::Tearing,engine::DisplaySync::Vsync,engine::DisplaySync::Automatic}) {
         engine::PresentationSettings s;s.enabled=lowQueue;s.fullscreen=fullscreen;s.display=sync;
         check(engine::presentationVsync(s)==(sync==engine::DisplaySync::Vsync)&&engine::presentationTearing(s)==(sync==engine::DisplaySync::Tearing),"Automatic neither waits for VSync nor tears (Present(0,0) replaces unshown frames), independently of low queue/fullscreen; only explicit Vsync waits and only explicit Tearing tears");
+    }
+    {
+        using namespace std::chrono_literals;
+        using Result = engine::PreviewGpuCompletionResult;
+        using TimePoint = std::chrono::steady_clock::time_point;
+        auto verifyWait = [&](TimePoint readyAt, TimePoint removedAt, TimePoint cancelAt) {
+            TimePoint current{};
+            const auto deadline = current + 100ms;
+            const auto result = engine::waitForPreviewGpuCompletion(deadline,
+                [&]{return current;}, [&]{return current >= cancelAt;},
+                [&]{return current < removedAt;}, [&]{return current >= readyAt;},
+                [&](TimePoint until){current = until;});
+            return std::pair{result, current};
+        };
+        const auto never = TimePoint::max();
+        const auto ready = verifyWait(TimePoint{} + 50ms, never, never);
+        check(ready.first == Result::Ready && ready.second < TimePoint{} + 100ms,
+              "overdue capture resumes when its submitted GPU fence completes");
+        const auto expired = verifyWait(never, never, never);
+        check(expired.first == Result::TimedOut && expired.second == TimePoint{} + 100ms,
+              "pending capture GPU fence cannot extend the fixed recovery window");
+        const auto removed = verifyWait(TimePoint{} + 50ms, TimePoint{} + 25ms, never);
+        check(removed.first == Result::DeviceLost && removed.second < TimePoint{} + 50ms,
+              "removed GPU device ends capture completion recovery");
+        const auto stopped = verifyWait(TimePoint{} + 25ms, never, TimePoint{} + 25ms);
+        check(stopped.first == Result::Cancelled && stopped.second < TimePoint{} + 100ms,
+              "stop cancels capture completion recovery even when the fence is ready");
     }
     {
         source::AudioInputRecovery retry;retry.reset(1000);
@@ -111,6 +143,13 @@ int main(){
         check(!retry.due(0,4500)&&retry.due(0,5000),"audio retry has bounded backoff instead of every video frame");
         check(!retry.due(1,5100)&&!retry.due(2,8100),"silent PCM packet progress prevents reconnect");
         check(!retry.due(2,11099)&&retry.due(2,11100),"audio-only PCM stall is detected while video may continue");
+        check(retry.due(2,12100)&&retry.due(2,14100),"subsequent stalled attempts back off");
+        check(retry.exhausted()&&!retry.due(2,20000)&&!retry.due(2,60000),"repeated failed audio recovery stops interrupting video instead of looping every 5 seconds");
+        check(!retry.due(3,61000)&&!retry.exhausted(),"later PCM progress re-arms recovery");
+        retry.disable();
+        check(retry.disabled()&&!retry.due(3,90000),"disabled audio recovery never fires after video-only fallback");
+        retry.reset(91000);
+        check(!retry.disabled()&&!retry.exhausted()&&retry.due(0,94000),"reset re-arms audio recovery for a new session");
     }
     {
         engine::EnhancementSettings s;s.nr=s.sr=true;s.multiplier=2;
@@ -151,7 +190,7 @@ int main(){
         check(!engine::disableFailedBackend(recovered,engine::FailedBackend::OpticalFlow),"repeated failure cannot create an unbounded recovery loop");
         source::DolbyVisionInfo dv;dv.present=dv.baseLayer=true;dv.profile=5;dv.compatibility=1;
         check(dv.route()==source::DolbyBaseLayer::Hdr10,"DV P5 base layer is pinned to the routed HDR10 container so the RPU conversion can run");
-        check(dv.description().find(L"还没有可用的 RPU 转换参数")!=std::wstring::npos,
+        check(dv.description().find(L"no usable RPU conversion parameters")!=std::wstring::npos,
               "DV P5 does not report an RPU conversion before its parameters are actually in effect");
         dv.profile5Converted=true;
         check(dv.description().find(L"IPT-PQ-C2")!=std::wstring::npos,
@@ -310,8 +349,8 @@ int main(){
                       "DV curve adapter converts PQ to nits with the ST 2084 curve");
             }
 
-            // Custom (P5): BL+EL 重建的参考实现，参数取自 Dolby FEL 测试片实测值
-            // （luma 逆映射恒等、coef_log2_denom=23、bit depth 10/10/12、NLQ LINEAR_DZ）。
+            // Custom (P5): Reference implementation of BL+EL reconstruction, parameters are taken from actual measured values of Dolby FEL test piece
+            // (luma inverse mapping identity, coef_log2_denom=23, bit depth 10/10/12, NLQ LINEAR_DZ).
             {
                 AVDOVIRpuDataHeader header{};
                 header.coef_log2_denom = 23;
@@ -342,7 +381,7 @@ int main(){
                     mapping.nlq[c].linear_deadzone_threshold = 0;
                 }
 
-                // 1) 本样本的 luma 曲线必须映射成恒等（v = s << 6），否则整条重建偏。
+                // 1) The luma curve of this sample must be mapped to identity (v = s << 6), otherwise the entire reconstruction will be biased.
                 bool identity = true;
                 for (int s : {0, 100, 512, 1023}) {
                     const auto v = engine::doviInverseMap(mapping, header, 0, s, s, s);
@@ -350,7 +389,7 @@ int main(){
                 }
                 check(identity, "DV P7 inverse mapping is identity for the HDR10 base layer");
 
-                // 2) NLQ：零点是 offset，已知样本对得上手算值
+                // 2) NLQ: The zero point is the offset, and the known samples are comparable to the hand-calculated values.
                 check(engine::doviNlq(mapping, 0, 10, 23, 512) == 0,
                       "DV P7 NLQ maps the offset to zero residual");
                 check(engine::doviNlq(mapping, 0, 10, 23, 514) == 24,
@@ -358,12 +397,12 @@ int main(){
                 check(engine::doviNlq(mapping, 0, 10, 23, 600) == 1400,
                       "DV P7 NLQ scales a +88 sample to +1400");
 
-                // 3) 重建：无残差时 h = (v + rounding) >> 4
+                // 3) Reconstruction: h = (v + rounding) >> 4 when no residuals
                 check(engine::doviComposeLumaSample(mapping, header, 512, 512) == 2048,
                       "DV P7 reconstruction passes the base layer through when EL is zero");
                 check(engine::doviComposeLumaSample(mapping, header, 512, 600) == 2136,
                       "DV P7 reconstruction adds the EL residual (2048 + 88)");
-                // 4) disable_residual_flag 时必须忽略 EL
+                // 4) EL must be ignored when disable_residual_flag
                 header.disable_residual_flag = 1;
                 check(engine::doviComposeLumaSample(mapping, header, 512, 600) == 2048,
                       "DV P7 reconstruction ignores EL when residual is disabled");
@@ -373,7 +412,7 @@ int main(){
 
         }
 
-            // Custom (P5): P7 参数打包（与着色器 dv0..dv2 的布局一一对应）
+            // Custom (P5): P7 parameter packaging (one-to-one correspondence with the layout of shader dv0..dv2)
             {
                 AVDOVIDataMapping mapping{};
                 AVDOVIRpuDataHeader header{};
@@ -564,7 +603,9 @@ int main(){
     auto attempted=audioOnly;attempted.model.style=1;
     check(attempted.sameVideoConfiguration(s),"bypassed NR model changes retain video configuration");
     auto activeNr=s;activeNr.nr=true;auto activeEdit=activeNr;activeEdit.model.style=1;
-    check(!activeEdit.sameVideoConfiguration(activeNr),"active NR model changes still invalidate video configuration");
+    check(activeEdit.sameVideoConfiguration(activeNr)&&!activeEdit.sameActiveVideoParameters(activeNr),"active NR style edits update live without rebuilding the graph");
+    auto activeBinary=activeNr;activeBinary.model.performance=!activeNr.model.performance;
+    check(!activeBinary.sameVideoConfiguration(activeNr),"active NR model binary changes still invalidate video configuration");
     auto latest=attempted;latest.audioOffsetMs=100;latest.rejectVideoRequest(attempted,s);
     check(latest.revision==s.revision&&latest.model==s.model&&latest.audioOffsetMs==100,"video failure preserves a newer independent audio request");
     latest=attempted;latest.rejectVideoRequest(attempted,s);
@@ -634,6 +675,25 @@ int main(){
             veyra::source::captureDesiredVideoBuffers(veyra::source::CaptureBufferMode::Minimum,3840,2160)==1&&
             veyra::source::captureDesiredVideoBuffers(veyra::source::CaptureBufferMode::DriverDefault,1920,1080)==0,
             "capture buffer policy: auto 2/3 by size, minimum 1, driver default none");
+        using veyra::source::CaptureBufferMode;
+        check(veyra::source::captureSinkVideoBuffers(CaptureBufferMode::Auto,1920,1080,false)==2&&
+            veyra::source::captureSinkVideoBuffers(CaptureBufferMode::Auto,1920,1080,true)==2&&
+            veyra::source::captureSinkVideoBuffers(CaptureBufferMode::Auto,3840,2160,true)==3&&
+            veyra::source::captureSinkVideoBuffers(CaptureBufferMode::Minimum,1920,1080,true)==1&&
+            veyra::source::captureSinkVideoBuffers(CaptureBufferMode::DriverDefault,1920,1080,false)==3&&
+            veyra::source::captureSinkVideoBuffers(CaptureBufferMode::DriverDefault,1920,1080,true)==4&&
+            veyra::source::captureSinkVideoBuffers(CaptureBufferMode::Auto,0,0,true)==4,
+            "sink floor follows auto/minimum and keeps the historical pool otherwise");
+        check(veyra::source::captureMjpegQueueLimit(CaptureBufferMode::Auto,1920,1080)==2&&
+            veyra::source::captureMjpegQueueLimit(CaptureBufferMode::Minimum,1280,720)==1&&
+            veyra::source::captureMjpegQueueLimit(CaptureBufferMode::Auto,2560,1440)==3&&
+            veyra::source::captureMjpegQueueLimit(CaptureBufferMode::DriverDefault,1920,1080)==3,
+            "MJPEG waiting line matches the pin pool and stays at 3 when not intervening");
+        check(veyra::source::captureCompressedBufferBytes(0)==512*1024&&
+            veyra::source::captureCompressedBufferBytes(1000)==512*1024&&
+            veyra::source::captureCompressedBufferBytes(800*1024)==800*1024&&
+            veyra::source::captureCompressedBufferBytes(16*1024*1024)==512*1024,
+            "compressed allocator bytes keep 512 KiB unless the declared image is larger and plausible");
     }
     {
         using veyra::source::CaptureFormatTier;
@@ -807,6 +867,10 @@ int main(){
     cadence.reset();for(int i=0;i<120;++i)cadence.observe(i*20.0,.01,true);check(cadence.measuredRate()==50,"moving 50fps cadence");
     cadence.reset();for(int i=0;i<120;++i)cadence.observe(i*1000.0/60,.01,true);check(cadence.measuredRate()==60,"moving 60fps cadence");check(cadence.confirmedRate(engine::ContentRate::Fps60)==60&&cadence.confirmedRate(engine::ContentRate::Fps30)==0&&cadence.conflicts(engine::ContentRate::Fps30),"manual identification target is not a resampling fiction");
     check(diagnostics::redact("failure C:\\Users\\private-user\\media file.mp4\nserial=DEVICE123\nuser=private-user").find("private-user")==std::string::npos,"redact Windows paths, usernames and serials");
+    {
+        const auto r=diagnostics::redact("GET /v1?key=SECRET1&q=1 failed\nAuthorization: Bearer SECRET2\nbearer SECRET3\nCookie: sid=SECRET4");
+        check(r.find("SECRET")==std::string::npos&&r.find("q=1")!=std::string::npos,"redact query keys, bearer tokens and auth/cookie headers");
+    }
     engine::CfrTimeline high(1000,1,.000001,0);bool highOk=true;for(unsigned i=0;i<1000;++i)highOk &= high.accepts(i,i/1000.0);check(highOk&&!high.accepts(1000,1.001),"1000fps preserves exact timestamps and rejects dropped frame");
     engine::CfrTimeline cfr(60,1,.001,0);bool quantized=true;
     for(unsigned i=0;i<6000;++i)quantized &= cfr.accepts(i,std::round(i*1000.0/60)/1000);

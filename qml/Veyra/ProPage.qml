@@ -1,10 +1,10 @@
-// 专业模式 · 列表视图, rebuilt from the design (pages-pro.js + pages.css .pro).
+// Pro mode · List view, rebuilt from the design (pages-pro.js + pages.css.pro).
 //
 // The design's grid: 1fr | 376px columns, rows auto | 1fr | auto, gap 10,
 // padding 14. The inspector spans rows 2-3 on the right; the three meters sit
 // under the video with room for the active rate-policy explanation.
 //
-// The chain order is fixed (SR → NR layers → protect → HDR → 补帧) and is NOT
+// The chain order is fixed (SR → NR layers → protect → HDR → frame generation) and is NOT
 // reorderable here: the user's reason was that dragging breaks the pipeline for
 // beginners. Node mode is where free arrangement lives, and it is a separate page
 // reached through the view toggle (which confirms first, per the design).
@@ -18,10 +18,20 @@ import QtQuick.Effects
 
 VPage {
     id: root
+    property real topChromeInset: 0
+    readonly property bool nrWarmingUp: nrWarmup.active
+    dragStripHeight: (head.compact ? 92 : 56) + root.topChromeInset
     property alias videoBackgroundHost: videoArea
     signal requestPage(string page)
     signal requestDialog(string key)
     signal requestFullscreen()
+    signal requestGuide()
+    signal requestDiagnostics()
+    signal requestSettingsSection(string sec)
+    signal requestNrTuning(int nodeIndex, string initialTab)
+    property bool controllerPanelAvailable: false
+    property bool controllerPanelOpen: false
+    signal requestControllerPanel()
     // Fullscreen quick-adjust (Home, Main.qml): only the inspector is shown, moved
     // to the left of the picture, cut out of the native video window.
     property bool overlay: false
@@ -88,7 +98,7 @@ VPage {
     }
     onTabChanged: Qt.callLater(() => stagger(tab === "quality" ? qualityCol : tab === "fg" ? fgCol
                                            : tab === "color" ? colourPanel.sectionColumn
-                                           : tab === "audio" ? audioCol : displayCol, 30, 460, 10))
+                                           : displayCol, 30, 460, 10))
 
     // M30: the NR layer card that was just added pops in; the number is reset
     // shortly after so a later rebuild of the list does not pop it again.
@@ -112,7 +122,7 @@ VPage {
         if (at < 0) at = rest.length
         return rest.slice(0, at).concat(chain.filter(n => n.type === "aa"), rest.slice(at))
     }
-    // 处理顺序 "点击定位": switch to the chip's tab, open its card and scroll
+    // Processing sequence "click to locate": switch to the chip's tab, open its card and scroll
     // the inspector so the card sits at the top.
     function locateNode(chip) {
         selectedEffect = chip.index
@@ -159,7 +169,7 @@ VPage {
     }
 
     // The NR layer card wraps the shared editor (NrLayerEditor.qml).
-    // 显示同步 and 输出上限 (1.4.4 PresentationSettings), shared by the list 补帧
+    // Display sync and output cap (1.4.4 PresentationSettings), shared by the list frame generation
     // page and the node editor's output box (ProPage.PresentationRows).
     component PresentationRows: ProPresentationRows {}    // A performance orb: a ring filled to `fraction` (green under 70 %, amber
     // under 100 %, red above), the value in the middle, the label under it.
@@ -169,8 +179,8 @@ VPage {
     // against the source frame budget, GPU utilization, and whether the output
     // keeps up with its target rate.
     component PerfOrbs: ProPerfOrbs {}
-    // The status light: 1.4.4's 当前状态 (正常 / 补帧调度降档 / 输出未达标 /
-    // 输入帧率不足 …) as a glowing strip with the detail beside it.
+    // The status light: 1.4.4's current status (normal / frame generation scheduling downshift / output not up to standard /
+    // Insufficient input frame rate...) as a glowing strip with the detail beside it.
     component StatusLight: ProStatusLight {}
 
     component StatusSummary: ProStatusSummary {}
@@ -185,13 +195,14 @@ VPage {
         signal enabledEdited(int nodeIndex, bool enabled)
         signal duplicateRequested(int nodeIndex)
         signal removeRequested(int nodeIndex)
+        signal resetRequested(int nodeIndex)
         signal orderEdited(bool enabled)
         objectName: "nr-card-" + layerNumber
         Layout.fillWidth: true
         glyph: "wand"; hue: Theme.accent
         compactHeader: true
         popIn: layerNumber === root.popLayer
-        title: qsTr("NR 层 ") + layerNumber
+        title: (layerData.residualStack ? qsTr("NR residual layer ") : qsTr("NR layer ")) + layerNumber
         // .lnum: the layer number where a stage card has its icon.
         headerLeadingActions: Rectangle {
             implicitWidth: 22; implicitHeight: 22; radius: 7
@@ -208,16 +219,17 @@ VPage {
             objectName: "nr-card-more-" + card.layerNumber
             icon: true; ghost: true; iconName: "dup"
             implicitWidth: 26; implicitHeight: 26
-            tip: qsTr("复制 · 恢复默认 · 删除")
+            tip: qsTr("Copy · reset · delete")
             onClicked: { nrLayerMenu.layer = card; nrLayerMenu.openAt(this, "down") }
         }
-        // This layer's own GPU time (list mode keys a node by its index + 2).
-        readonly property var timing: veyra.nodeTimings[String(layerData.index + 2)] || ({})
+        readonly property var timing: veyra.nodeTimings[String(layerData.id)] || ({})
         readonly property string timingText: timing.state === "measured" ? timing.ms.toFixed(2) + " ms"
-                                           : timing.state === "pending" ? qsTr("等待样本")
-                                           : timing.state === "failed" ? qsTr("启用失败") : ""
-        summary: nrEditor.sizeLabel + qsTr(" · 强度 ") + layerData.intensity.toFixed(2)
-                 + (layerData.enabled ? (timingText.length > 0 ? " · " + timingText : "") : qsTr(" · 已旁路"))
+                                           : timing.state === "pending" ? (root.nrWarmingUp && layerData.runtime === 4 ? qsTr("Preparing") : qsTr("Waiting for samples"))
+                                           : timing.state === "failed" ? qsTr("Failed to enable") : ""
+        summary: (layerData.residualStack ? qsTr("Stack strength ") + layerData.stackStrength.toFixed(2)
+                                        : nrEditor.sizeLabel + qsTr(" · strength ") + layerData.intensity.toFixed(2))
+                 + (layerData.enabled && (!layerData.residualStack || layerData.stackHasBase)
+                    ? (timingText.length > 0 ? " · " + timingText : "") : qsTr(" · bypassed"))
         on: layerData.enabled
         onToggled: on => enabledEdited(layerData.index, on)
         NrLayerEditor {
@@ -229,7 +241,9 @@ VPage {
             onEdited: (i, k, v) => card.edited(i, k, v)
             onDuplicateRequested: i => card.duplicateRequested(i)
             onRemoveRequested: i => card.removeRequested(i)
+            onResetRequested: i => card.resetRequested(i)
             onOrderEdited: e => card.orderEdited(e)
+            onOpenTuningRequested: (i, tab) => root.requestNrTuning(i, tab)
         }
     }
 
@@ -243,7 +257,7 @@ VPage {
         glyph: "heart"; hue: "#FF8FBF"
         compactHeader: true
         popIn: layerNumber === root.popBeauty
-        title: qsTr("美颜层 ") + layerNumber
+        title: qsTr("Beauty layer ") + layerNumber
         headerLeadingActions: Rectangle {
             implicitWidth: 22; implicitHeight: 22; radius: 7
             color: Qt.rgba(1, 143 / 255, 191 / 255, 0.16)
@@ -261,20 +275,21 @@ VPage {
                 objectName: "beauty-card-more-" + card.layerNumber
                 icon: true; ghost: true; iconName: "dup"
                 implicitWidth: 26; implicitHeight: 26
-                tip: qsTr("复制 · 移动 · 恢复默认 · 删除")
+                tip: qsTr("Copy · move · reset · delete")
                 onClicked: { beautyLayerMenu.layer = card; beautyLayerMenu.openAt(this, "down") }
             }
             VButton {
                 objectName: "beauty-card-delete-" + card.layerNumber
                 icon: true; ghost: true; iconName: "trash"
                 implicitWidth: 26; implicitHeight: 26
-                tip: qsTr("删除这一层")
-                onClicked: veyra.removeEffect(card.layerData.index)
+                tip: qsTr("Delete this layer")
+                onClicked: root.confirmRemoveLayer(card,
+                                                   () => veyra.removeEffect(card.layerData.index))
             }
         }
         readonly property var timing: veyra.nodeTimings[String(layerData.index + 2)] || ({})
         readonly property string timingText: timing.state === "measured" ? timing.ms.toFixed(2) + " ms"
-                                           : timing.state === "pending" ? qsTr("等待样本") : ""
+                                           : timing.state === "pending" ? qsTr("Waiting for samples") : ""
         summary: layerData.summary + (layerData.enabled && timingText.length > 0 ? " · " + timingText : "")
         on: layerData.enabled
         onToggled: on => veyra.setBeautyParameterAt(layerData.index, "enabled", on ? 1 : 0)
@@ -299,8 +314,22 @@ VPage {
         anchors.left: parent.left
         anchors.right: parent.right
         anchors.top: parent.top
-        anchors.margins: 14
-        readonly property bool compactActions: width < 850
+        anchors.leftMargin: 14
+        anchors.rightMargin: 14
+        anchors.topMargin: 14 + root.topChromeInset
+        FontMetrics { id: actionMetrics; font.family: Theme.fontUi; font.pixelSize: Theme.fsBody; font.weight: Font.Medium }
+        readonly property real expandedActionsWidth:
+            modeSwitch.implicitWidth
+            + (25 + 24 + actionMetrics.advanceWidth(qsTr("Screenshot")))
+            + (9 + 7 + 24 + actionMetrics.advanceWidth(recordLabel.text))
+            + (actionMetrics.advanceWidth(qsTr("Virtual camera")) + 6 + 34)
+            + (actionMetrics.advanceWidth(qsTr("Instant replay")) + 6 + 34)
+            + (veyra.replayEnabled ? (25 + 24 + actionMetrics.advanceWidth(replayBtn.text) + 8) : 0)
+            + 32 + (root.controllerPanelAvailable ? 40 : 0) + 32
+            + (25 + 24 + actionMetrics.advanceWidth(qsTr("Auto setup")))
+            + (68 + Math.min(180, actionMetrics.advanceWidth(presetBtn.text)))
+            + 8 * 8
+        readonly property bool compactActions: width < 1080 || width - expandedActionsWidth < 400
         readonly property bool compact: width < 972 || width - headActions.implicitWidth < 320
         height: compact ? 72 : 32
 
@@ -312,11 +341,20 @@ VPage {
             width: head.compact ? head.width : Math.max(0, head.width - actionViewport.width - 16)
             height: 32
             spacing: 8
+            clip: true
             readonly property real loadingSpace: sourceLoading.visible ? sourceLoading.implicitWidth + spacing : 0
-            // The source button uses 68 px for its two icons and padding.
-            readonly property real titleAndFormatSpace: width - 68 - spacing * (formatTag.visible ? 2 : 1)
-                - loadingSpace - (outputTag.visible ? outputTag.implicitWidth + spacing : 0)
-            readonly property real formatLimit: Math.max(40, titleAndFormatSpace - 32)
+            // Reserve a readable floor for sourceBtn (68px chrome + 96px text), full formatTag, loading, and trailing spacer before showing outputTag.
+            readonly property real minFormatSpace: formatTag.visible ? formatTag.implicitWidth + spacing : 0
+            readonly property real outputNeededWidth: 164 + minFormatSpace + loadingSpace + spacing + outputTag.implicitWidth + spacing
+            readonly property real reservedOtherFull:
+                (formatTag.visible ? formatTag.implicitWidth + spacing : 0)
+                + loadingSpace
+                + (outputTag.visible ? outputTag.implicitWidth + spacing : 0)
+                + spacing
+            readonly property real maxPossibleSourceText: Math.max(0, width - 68 - loadingSpace
+                - (outputTag.visible ? outputTag.implicitWidth + spacing : 0)
+                - (formatTag.visible ? spacing : 0) - spacing)
+            readonly property real sourceFloor: Math.max(32, Math.min(96, maxPossibleSourceText))
 
             // pages-pro.js data-srcbtn: what is playing, with a chevron for the menu.
             VButton {
@@ -324,13 +362,11 @@ VPage {
                 objectName: "pro-source-button"
                 iconName: veyra.sourceKind === "ps5" ? "gamepad" : veyra.sourceKind === "moonlight" ? "cast" : veyra.sourceKind === "xbox" ? "gamepad" : veyra.sourceKind === "screen" ? "monitor"
                         : veyra.sourceKind === "image" ? "image" : veyra.sourceKind === "file" ? "film" : "video"
-                text: veyra.sourceTitle.length > 0 ? veyra.sourceTitle : qsTr("片源")
+                text: veyra.sourceTitle.length > 0 ? veyra.sourceTitle : qsTr("Source")
                 tip: text
-                maxTextWidth: sourceLoading.visible
-                    ? Math.max(32, Math.min(260, sourceInfo.titleAndFormatSpace
-                        - (formatTag.visible ? Math.min(formatTag.implicitWidth, sourceInfo.formatLimit) : 0)))
-                    : Math.max(64, Math.min(260, sourceInfo.width - formatTag.implicitWidth
-                                           - (outputTag.visible ? outputTag.implicitWidth + 8 : 0) - 74))
+                maxTextWidth: Math.max(sourceInfo.sourceFloor,
+                    Math.min(260, sourceInfo.width - 68 - sourceInfo.reservedOtherFull))
+                Layout.maximumWidth: Math.max(68, sourceInfo.width)
                 trailingIcon: "down"
                 onClicked: sourceMenu.openAt(this, "down")
             }
@@ -338,11 +374,14 @@ VPage {
             VTag {
                 id: formatTag
                 objectName: "pro-format-tag"
-                text: veyra.sourceFormatText.length > 0 ? veyra.sourceFormatText : qsTr("未打开")
+                text: veyra.sourceFormatText.length > 0 ? veyra.sourceFormatText : qsTr("Not open")
                 visible: veyra.openingSource !== true || veyra.sourceFormatText.length > 0
-                Layout.maximumWidth: sourceLoading.visible ? sourceInfo.formatLimit : Infinity
-                elideText: sourceLoading.visible
-                ToolTip.visible: formatHover.hovered && width < implicitWidth
+                elideText: true
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.preferredWidth: implicitWidth
+                Layout.maximumWidth: implicitWidth
+                ToolTip.visible: formatHover.hovered && formatTag.truncated
                 ToolTip.text: text
                 HoverHandler { id: formatHover }
             }
@@ -359,7 +398,7 @@ VPage {
                     anchors.left: parent.left
                     anchors.right: parent.right
                     anchors.top: parent.top
-                    text: veyra.captureEnhancementLoading === true ? qsTr("正在准备增强") : qsTr("正在打开")
+                    text: veyra.captureEnhancementLoading === true ? qsTr("Preparing enhancements") : qsTr("Opening")
                     color: Theme.t2
                     font.family: Theme.fontUi
                     font.pixelSize: 11
@@ -404,11 +443,16 @@ VPage {
                 id: outputTag
                 objectName: "pro-output-summary"
                 visible: veyra.outputSummary.length > 0
-                    && (!sourceLoading.visible || sourceInfo.width >= 100 + sourceInfo.spacing * 4
-                        + sourceLoading.implicitWidth + formatTag.implicitWidth + implicitWidth)
-                text: qsTr("输出 ") + veyra.outputSummary.replace("x", "×")
+                    && sourceInfo.width >= sourceInfo.outputNeededWidth
+                text: qsTr("Output ") + veyra.outputSummary.replace("x", "×")
+                elideText: true
+                Layout.minimumWidth: 0
+                Layout.maximumWidth: implicitWidth
+                ToolTip.visible: outputHover.hovered && outputTag.truncated
+                ToolTip.text: text
+                HoverHandler { id: outputHover }
             }
-            Item { Layout.fillWidth: true }
+            Item { Layout.fillWidth: true; Layout.minimumWidth: 0; Layout.preferredWidth: 0 }
         }
 
         Flickable {
@@ -433,11 +477,12 @@ VPage {
             height: actionViewport.height
             spacing: 8
 
-            // View toggle. Choosing 节点 asks first, because switching rebuilds the
-            // whole processing chain (design note: 切换需要确认，会重建处理链).
+            // View toggle. Choosing node asks first, because switching rebuilds the
+            // whole processing chain (design note: The switch requires confirmation and the processing chain will be rebuilt).
             VSeg {
+                id: modeSwitch
                 objectName: "pro-mode-switch"
-                options: [{ id: "list", label: qsTr("列表"), icon: "list" }, { id: "node", label: qsTr("节点"), icon: "nodes" }]
+                options: [{ id: "list", label: qsTr("List"), icon: "list" }, { id: "node", label: qsTr("Nodes"), icon: "nodes" }]
                 current: veyra.nodeMode === 1 ? "node" : "list"
                 onPicked: id => {
                     const target = id === "node" ? 1 : 0
@@ -448,11 +493,12 @@ VPage {
             }
             VButton {
                 id: screenshotButton
+                visible: false
                 objectName: "pro-screenshot"
                 iconName: "camera"
-                text: head.compactActions ? "" : qsTr("截图")
+                text: head.compactActions ? "" : qsTr("Screenshot")
                 icon: head.compactActions
-                tip: qsTr("截图")
+                tip: qsTr("Screenshot")
                 Accessible.name: screenshotButton.tip
                 onClicked: veyra.takeScreenshot()
             }
@@ -463,6 +509,7 @@ VPage {
             // uses Layout.alignment instead of anchors.
             Rectangle {
                 id: recordControl
+                visible: false
                 objectName: "pro-record-control"
                 Layout.alignment: Qt.AlignVCenter
                 Layout.preferredWidth: recordRow.implicitWidth + 24
@@ -495,7 +542,7 @@ VPage {
                         anchors.verticalCenter: parent.verticalCenter
                         color: Theme.err
                         SequentialAnimation on opacity {
-                            running: veyra.recording || recordControl.countdown > 0
+                            running: recordDot.visible && !Theme.reduced && (veyra.recording || recordControl.countdown > 0)
                             loops: Animation.Infinite
                             NumberAnimation { to: 0.25; duration: veyra.recording ? 700 : 380; easing.type: Easing.InOutQuad }
                             NumberAnimation { to: 1.0; duration: veyra.recording ? 700 : 380; easing.type: Easing.InOutQuad }
@@ -506,9 +553,9 @@ VPage {
                         width: head.compactActions ? Math.min(96, implicitWidth) : implicitWidth
                         elide: Text.ElideRight
                         anchors.verticalCenter: parent.verticalCenter
-                        text: recordControl.countdown > 0 ? qsTr("录制 %1 秒").arg(recordControl.countdown)
-                              : veyra.recording ? qsTr("停止 %1").arg(recordControl.elapsed)
-                              : recordControl.saving ? qsTr("保存中…") : qsTr("录制")
+                        text: recordControl.countdown > 0 ? qsTr("Record in %1 s").arg(recordControl.countdown)
+                              : veyra.recording ? qsTr("Stop %1").arg(recordControl.elapsed)
+                              : recordControl.saving ? qsTr("Saving…") : qsTr("Record")
                         color: Theme.t1
                         font.family: Theme.fontUi
                         font.pixelSize: Theme.fsBody
@@ -558,13 +605,14 @@ VPage {
                 }
             }
             RowLayout {
+                visible: false
                 objectName: "pro-virtual-camera-control"
                 Layout.alignment: Qt.AlignVCenter
                 spacing: 6
                 VIcon { visible: head.compactActions; name: "video"; size: 14 }
                 Text {
                     visible: !head.compactActions
-                    text: qsTr("虚拟摄像机")
+                    text: qsTr("Virtual camera")
                     color: veyra.virtualCameraEnabled ? Theme.accent : Theme.t2
                     font.family: Theme.fontUi
                     font.pixelSize: Theme.fsBody
@@ -576,16 +624,17 @@ VPage {
                 }
                 HoverHandler { id: cameraHover }
                 ToolTip.visible: head.compactActions && cameraHover.hovered
-                ToolTip.text: qsTr("虚拟摄像机")
+                ToolTip.text: qsTr("Virtual camera")
             }
             RowLayout {
+                visible: false
                 objectName: "pro-replay-control"
                 Layout.alignment: Qt.AlignVCenter
                 spacing: 6
                 VIcon { visible: head.compactActions; name: "clock"; size: 14 }
                 Text {
                     visible: !head.compactActions
-                    text: qsTr("即时回放")
+                    text: qsTr("Instant replay")
                     color: Theme.t2
                     font.family: Theme.fontUi
                     font.pixelSize: Theme.fsBody
@@ -597,29 +646,59 @@ VPage {
                 }
                 HoverHandler { id: replayHover }
                 ToolTip.visible: head.compactActions && replayHover.hovered
-                ToolTip.text: qsTr("即时回放")
+                ToolTip.text: qsTr("Instant replay")
             }
             // Instant replay (#103): while the buffer is on, the time it holds;
             // a click saves it, as the replay shortcut does.
             VButton {
                 id: replayBtn
                 objectName: "pro-replay-save"
-                visible: veyra.replayEnabled
+                visible: false
                 readonly property var replay: veyra.replayState || ({})
                 readonly property int held: Math.max(0, replay.seconds || 0)
                 iconName: "clock"
-                text: replay.saving ? qsTr("保存中…")
-                      : qsTr("回放 %1").arg(Math.floor(held / 60) + ":" + (held % 60 < 10 ? "0" : "") + held % 60)
-                tip: qsTr("保存最近的画面和声音（%1）").arg(veyra.shortcuts.replay || qsTr("未设置快捷键"))
+                text: replay.saving ? qsTr("Saving…")
+                      : qsTr("Replay %1").arg(Math.floor(held / 60) + ":" + (held % 60 < 10 ? "0" : "") + held % 60)
+                tip: qsTr("Save the latest picture and sound (%1)").arg(veyra.shortcuts.replay || qsTr("no shortcut set"))
                 maxTextWidth: head.compactActions ? 84 : 0
                 enabled: !replay.saving && held > 0
                 onClicked: veyra.saveReplay("pro-button")
             }
             VButton {
+                visible: false
+                objectName: "pro-record-settings"
+                icon: true; ghost: true; iconName: "settings"
+                tip: qsTr("Recording, Replay & Virtual Camera Settings")
+                onClicked: root.requestSettingsSection("record")
+            }
+            ControllerPanelButton {
+                objectName: "pro-controller-panel"
+                visible: root.controllerPanelAvailable
+                icon: true
+                iconName: "gamepad"
+                ghost: !root.controllerPanelOpen
+                tip: qsTr("Controller & Keyboard/Mouse Mapping (Ctrl+Alt+F1)")
+                onClicked: root.requestControllerPanel()
+            }
+            VButton {
+                objectName: "pro-guide"
+                icon: true; ghost: true; iconName: "info"
+                tip: qsTr("Picture & Capture Quick Guide")
+                onClicked: root.requestGuide()
+            }
+            VButton {
+                objectName: "pro-autotune"
+                iconName: "sparkles"
+                text: head.compactActions ? "" : qsTr("Auto setup")
+                icon: head.compactActions
+                tip: qsTr("Auto setup: runs a few frame-generation setups for real and recommends from the results")
+                onClicked: root.requestDialog("autotune")
+            }
+            VButton {
                 id: presetBtn
                 iconName: "layers"
                 trailingIcon: "down"
-                text: qsTr("预设：") + veyra.currentPresetName
+                text: qsTr("Preset: ") + veyra.currentPresetName
                 tip: text
                 maxTextWidth: head.compactActions ? 110 : 180
                 onClicked: presetMenu.openAt(this, "down")
@@ -629,13 +708,17 @@ VPage {
 
     // One geometry contract for this layout and Main's native video HWND.
     // These are available before the first layout pass when a source is opened.
+    readonly property bool metersCollapsed: !root.onboardingActive && !!veyra.preferences.proMetersCollapsed
     readonly property real videoColumnWidth: Math.max(1, root.width - root.inspectorWidth - 14 * 2 - 10)
-    readonly property real metersHeight: Math.max(172, meter3Content.implicitHeight + 28, stageGrid.implicitHeight + 66)
-    readonly property real pictureSpace: root.height - 14 * 2 - head.height - 10 - transport.height
-    readonly property bool showMeters: root.onboardingActive || pictureSpace >= metersHeight + 10 + 80
+    readonly property real expandedMetersHeight: Math.max(176, stageGrid.implicitHeight + 66)
+    readonly property real compactMetersHeight: 56
+    readonly property real metersGap: 12
+    readonly property real metersHeight: metersCollapsed ? compactMetersHeight : expandedMetersHeight
+    readonly property real pictureSpace: root.height - 14 * 2 - root.topChromeInset - head.height - 10 - transport.height
+    readonly property bool showMeters: root.onboardingActive || pictureSpace >= metersHeight + metersGap + 80
     readonly property real videoCardHeight: Math.max(transport.height + 1,
-        pictureSpace + transport.height - (showMeters ? metersHeight + 10 : 0))
-    readonly property rect videoViewport: Qt.rect(14, 14 + head.height + 10,
+        pictureSpace + transport.height - (showMeters ? metersHeight + metersGap : 0))
+    readonly property rect videoViewport: Qt.rect(14, 14 + root.topChromeInset + head.height + 10,
         root.videoColumnWidth, root.videoCardHeight - transport.height)
 
     // --- video + transport bar -------------------------------------------
@@ -694,7 +777,7 @@ VPage {
                     veyra.commitProtectionDraw(start.x, start.y, p.x, p.y)
                 }
             }
-            // 分屏对比: drag the divider (the presenter draws it) across the picture.
+            // Split screen comparison: drag the divider (the presenter draws it) across the picture.
             MouseArea {
                 objectName: "pro-compare-drag"
                 anchors.fill: parent
@@ -740,6 +823,14 @@ VPage {
                 height: 34
                 spacing: 10
                 Item {
+                    visible: veyra.timelineSeekable && !veyra.liveTimeshift.available
+                    implicitWidth: 22; implicitHeight: 28
+                    VIcon { anchors.centerIn: parent; name: "skipback"; size: 13; color: prevHover.hovered ? Theme.t1 : Theme.t2 }
+                    HoverHandler { id: prevHover; cursorShape: Qt.PointingHandCursor }
+                    ToolTip.visible: prevHover.hovered; ToolTip.text: qsTr("Previous Episode"); ToolTip.delay: 350
+                    TapHandler { onTapped: veyra.playAdjacentTrack(-1) }
+                }
+                Item {
                     implicitWidth: 28; implicitHeight: 28
                     VIcon {
                         anchors.centerIn: parent
@@ -748,6 +839,19 @@ VPage {
                     }
                     HoverHandler { cursorShape: Qt.PointingHandCursor }
                     TapHandler { onTapped: veyra.togglePlayPause() }
+                }
+                Ps5StreamStopButton {
+                    backend: veyra
+                    implicitWidth: 28; implicitHeight: 28
+                    onRequestStop: root.requestDialog("ps5-stop")
+                }
+                Item {
+                    visible: veyra.timelineSeekable && !veyra.liveTimeshift.available
+                    implicitWidth: 22; implicitHeight: 28
+                    VIcon { anchors.centerIn: parent; name: "skipfwd"; size: 13; color: nextHover.hovered ? Theme.t1 : Theme.t2 }
+                    HoverHandler { id: nextHover; cursorShape: Qt.PointingHandCursor }
+                    ToolTip.visible: nextHover.hovered; ToolTip.text: qsTr("Next Episode"); ToolTip.delay: 350
+                    TapHandler { onTapped: veyra.playAdjacentTrack(1) }
                 }
                 Text {
                     text: veyra.positionText
@@ -765,13 +869,13 @@ VPage {
                         width: parent.width
                         height: 3
                         radius: 9
-                        color: Qt.rgba(1, 1, 1, 0.14)
-                        // White; the sunset gradient along the rail in the dusk palette.
+                        color: Theme.tint(0.14)
+                        // White in classic, accent in light, sunset gradient in dusk.
                         Rectangle {
                             width: parent.width * proSeekArea.frac
                             height: parent.height
                             radius: 9
-                            color: "#FFFFFF"
+                            color: Theme.seekFill
                             visible: !Theme.accentGradient
                         }
                         VAccentFill {
@@ -790,7 +894,9 @@ VPage {
                     readonly property real frac: scrubbing ? scrubFrac : Math.max(0, Math.min(1, veyra.progress))
                     Rectangle {
                         width: 11; height: 11; radius: 5.5
-                        color: "#FFFFFF"
+                        color: Theme.seekThumb
+                        border.width: Theme.light ? 1.5 : 0
+                        border.color: Theme.seekThumbBorder
                         anchors.verticalCenter: parent.verticalCenter
                         x: proSeekArea.frac * proSeekArea.width - width / 2
                         visible: proSeekMouse.containsMouse || proSeekArea.scrubbing
@@ -836,7 +942,7 @@ VPage {
                     objectName: "pro-return-live"
                     visible: veyra.liveTimeshift.available
                     ghost: true
-                    text: qsTr("回到直播")
+                    text: qsTr("Go live")
                     onClicked: veyra.returnToLive()
                 }
             }
@@ -853,10 +959,10 @@ VPage {
                     objectName: "pro-fg-tag"
                     visible: veyra.hasSource
                     kind: veyra.fgEnabled ? "acc" : ""
-                    text: veyra.fgEnabled ? veyra.fgMultiplier + "X" : qsTr("补帧关")
+                    text: veyra.fgEnabled ? veyra.fgMultiplier + "X" : qsTr("FG off")
                 }
                 // Subtitle and audio-track menus (field request 2026-10-01), the same menus as the
-                // 极简 pill's, beside the fullscreen button.
+                // Minimalist pill's, beside the fullscreen button.
                 component BarButton: Item {
                     id: barBtn
                     property string glyph: ""
@@ -878,8 +984,8 @@ VPage {
                     id: proCcButton
                     objectName: "pro-subtitles"
                     glyph: "cc"
-                    tip: qsTr("字幕")
-                    visible: veyra.hasSource && !veyra.isCapture
+                    tip: qsTr("Subtitles & Live Translation")
+                    visible: veyra.hasSource
                     onTapped: proCcMenu.openAt(proCcButton, "up")
                 }
                 BarButton {
@@ -895,7 +1001,7 @@ VPage {
                     id: proPlaylistButton
                     objectName: "pro-playlist"
                     glyph: "list"
-                    tip: qsTr("播放列表")
+                    tip: qsTr("Playlist")
                     enabled: root.playlistActionEnabled
                     Accessible.role: Accessible.Button
                     Accessible.name: tip
@@ -910,19 +1016,20 @@ VPage {
                     HoverHandler { id: fullHover; cursorShape: Qt.PointingHandCursor }
                     TapHandler { onTapped: root.requestFullscreen() }
                     ToolTip.visible: fullHover.hovered
-                    ToolTip.text: qsTr("全屏（双击画面 / F11）· 全屏后按 %1 打开快速调节").arg("Home")
+                    ToolTip.text: qsTr("Fullscreen (double-click / F11) · Press %1 for quick adjustments").arg("Home")
                 }
             }
         }
     }
 
-    // --- meters (at least 172px, three cards) -----------------------------
+    // --- meters (at least 176px, three cards; collapsible to a 54px bar) --
     RowLayout {
         id: meters
-        visible: !root.overlay && root.showMeters
+        objectName: "pro-meters-expanded"
+        visible: !root.overlay && root.showMeters && !root.metersCollapsed
         anchors.left: vwrap.left
         anchors.top: vwrap.bottom
-        anchors.topMargin: 10
+        anchors.topMargin: root.metersGap
         anchors.bottom: parent.bottom
         anchors.bottomMargin: 14
         width: vwrap.width
@@ -950,17 +1057,17 @@ VPage {
                 spacing: 6
                 RowLayout {
                     Layout.fillWidth: true
-                    VEyebrow { Layout.fillWidth: true; text: qsTr("信号") }
-                    // 刷新显示器状态: Windows HDR, refresh rate and variable refresh are
+                    VEyebrow { Layout.fillWidth: true; text: qsTr("Signal") }
+                    // Refresh monitor status: Windows HDR, refresh rate and variable refresh are
                     // read on events only (startup, a display or monitor change, the
-                    // 可变刷新 switch turned on); this asks the driver again.
+                    // variable refresh switch turned on); this asks the driver again.
                     Item {
                         implicitWidth: 22; implicitHeight: 22
                         VButton {
                             objectName: "pro-display-refresh"
                             anchors.fill: parent
                             visible: !veyra.displayChecking
-                            icon: true; ghost: true; iconName: "refresh"; tip: qsTr("刷新显示器状态")
+                            icon: true; ghost: true; iconName: "refresh"; tip: qsTr("Refresh display state")
                             onClicked: veyra.recheckDisplay()
                         }
                         VSpinner { anchors.centerIn: parent; visible: veyra.displayChecking }
@@ -971,7 +1078,7 @@ VPage {
                     columns: 2
                     columnSpacing: 14
                     rowSpacing: 4
-                    Text { text: qsTr("输入"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
+                    Text { text: qsTr("Input"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
                     Text {
                         Layout.fillWidth: true
                         text: veyra.sourceSummary.length > 0
@@ -980,21 +1087,21 @@ VPage {
                         color: Theme.t1; font.family: Theme.fontMono; font.pixelSize: 12
                         horizontalAlignment: Text.AlignRight
                     }
-                    Text { text: qsTr("输出"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
+                    Text { text: qsTr("Output"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
                     Text {
                         Layout.fillWidth: true
                         text: veyra.outputSummary.length > 0 ? veyra.outputSummary : "—"
                         color: Theme.t1; font.family: Theme.fontMono; font.pixelSize: 12
                         horizontalAlignment: Text.AlignRight
                     }
-                    Text { text: qsTr("光流"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
+                    Text { text: qsTr("Optical flow"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
                     Text {
                         Layout.fillWidth: true
-                        text: veyra.flowBackend.length > 0 ? veyra.flowBackend : qsTr("未执行")
+                        text: veyra.flowBackend.length > 0 ? veyra.flowBackend : qsTr("Not run")
                         color: Theme.t1; font.family: Theme.fontMono; font.pixelSize: 12
                         horizontalAlignment: Text.AlignRight
                     }
-                    Text { text: qsTr("色彩"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
+                    Text { text: qsTr("Color"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
                     Text {
                         Layout.fillWidth: true
                         text: veyra.colorStatus.length > 0 ? veyra.colorStatus : "—"
@@ -1003,15 +1110,15 @@ VPage {
                         elide: Text.ElideRight
                     }
                     // The shown monitor: the video's while playing, otherwise the window's.
-                    Text { text: qsTr("系统 HDR"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
+                    Text { text: qsTr("Windows HDR"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
                     Text {
                         objectName: "pro-display-hdr"
                         Layout.fillWidth: true
-                        text: veyra.displayHdr > 0 ? qsTr("开") : veyra.displayHdr === 0 ? qsTr("关") : qsTr("未知")
+                        text: veyra.displayHdr > 0 ? qsTr("On") : veyra.displayHdr === 0 ? qsTr("Off") : qsTr("Unknown")
                         color: Theme.t1; font.family: Theme.fontMono; font.pixelSize: 12
                         horizontalAlignment: Text.AlignRight
                     }
-                    Text { text: qsTr("可变刷新"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
+                    Text { text: qsTr("Variable refresh"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
                     Text {
                         objectName: "pro-display-vrr"
                         Layout.fillWidth: true
@@ -1021,7 +1128,7 @@ VPage {
                         elide: Text.ElideRight
                     }
                     // Network / server playback (#48): buffer, download speed, reconnects.
-                    Text { visible: veyra.networkActive; text: qsTr("网络"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
+                    Text { visible: veyra.networkActive; text: qsTr("Network"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
                     Text {
                         objectName: "pro-network-summary"
                         visible: veyra.networkActive
@@ -1044,6 +1151,7 @@ VPage {
         Rectangle {
             id: meter2
             objectName: "pro-meter-stages"
+            readonly property var stageRows: veyra.stageTimings
             // Too narrow for label, bar and value side by side in two columns: the
             // bars and the budget note go, the values stay.
             readonly property bool narrow: width < 380
@@ -1061,13 +1169,29 @@ VPage {
                 spacing: 5
                 RowLayout {
                     Layout.fillWidth: true
-                    VEyebrow { text: qsTr("GPU 阶段耗时 · 最近一秒平均"); Layout.fillWidth: true }
+                    VEyebrow { text: qsTr("GPU stages · 1 s average"); Layout.fillWidth: true }
                     Text {
                         visible: !meter2.narrow
-                        text: qsTr("预算 ") + veyra.stageBudgetMs.toFixed(1) + qsTr(" ms / 源帧")
+                        text: qsTr("Budget ") + veyra.stageBudgetMs.toFixed(1) + qsTr(" ms / frame")
                         color: Theme.t3
                         font.family: Theme.fontMono
                         font.pixelSize: 11
+                    }
+                }
+                // Compact 1-line signal fallback when narrow window hides the left Signal card.
+                RowLayout {
+                    visible: !meter1.visible
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Text {
+                        Layout.fillWidth: true
+                        elide: Text.ElideRight
+                        color: Theme.t3
+                        font.family: Theme.fontMono
+                        font.pixelSize: 10
+                        text: (veyra.sourceSummary.length > 0 ? veyra.sourceSummary + " · " + veyra.sourceFps.toFixed(0) + "p" : "—")
+                              + (veyra.colorStatus.length > 0 ? " · " + veyra.colorStatus : "")
+                              + (veyra.displayRefreshHz > 0 ? " · " + Math.round(veyra.displayRefreshHz) + "Hz" : "")
                     }
                 }
                 // Switch to one column when two complete translated readings do not fit.
@@ -1079,28 +1203,28 @@ VPage {
                     FontMetrics { id: stageLabelMetrics; font.family: Theme.fontUi; font.pixelSize: Theme.fsSmall }
                     readonly property real stageLabelWidth: {
                         let w = 52
-                        for (const r of veyra.stageTimings) w = Math.max(w, Math.ceil(stageLabelMetrics.advanceWidth(r.label || "")) + 6)
+                        for (const r of meter2.stageRows) w = Math.max(w, Math.ceil(stageLabelMetrics.advanceWidth(r.label || "")) + 6)
                         return w
                     }
                     // The value column fits "000.0 ms" and the unmeasured word in the interface
                     // language (a fixed 48px let the English "Not measured" run out of the card).
                     FontMetrics { id: stageValueMetrics; font.family: Theme.fontMono; font.pixelSize: 11 }
-                    readonly property real stageValueWidth: Math.min(120, Math.ceil(Math.max(stageValueMetrics.advanceWidth("000.0 ms"), stageValueMetrics.advanceWidth(qsTr("未测量")))) + 2)
+                    readonly property real stageValueWidth: Math.min(120, Math.ceil(Math.max(stageValueMetrics.advanceWidth("000.0 ms"), stageValueMetrics.advanceWidth(qsTr("Not measured")))) + 2)
                     Layout.fillWidth: true
                     columns: meter2.width - 28 >= 2 * (stageLabelWidth + stageValueWidth + 16) + 16 ? 2 : 1
                     columnSpacing: 16
                     rowSpacing: 6
                     flow: GridLayout.TopToBottom
-                    rows: Math.max(1, Math.ceil(veyra.stageTimings.length / columns))
+                    rows: Math.max(1, Math.ceil(meter2.stageRows.length / columns))
                 // The model is the row count, not the list: the list is a new array on
                 // every snapshot, and a list model rebuilt the rows each time, so every
                 // bar restarted from 0 (the 0 / 5.8 / 0 / 5.8 flicker in the field).
                 Repeater {
-                    model: veyra.stageTimings.length
+                    model: meter2.stageRows.length
                     delegate: RowLayout {
                         id: stageRow
                         required property int index
-                        readonly property var modelData: veyra.stageTimings[index] || ({ label: "", ms: 0, fraction: 0, measured: false, color: "transparent" })
+                        readonly property var modelData: meter2.stageRows[index] || ({ label: "", ms: 0, fraction: 0, measured: false, color: "transparent" })
                         Layout.fillWidth: true
                         Layout.preferredWidth: 1
                         spacing: 8
@@ -1122,7 +1246,7 @@ VPage {
                                 width: parent.width
                                 height: 5
                                 radius: 9
-                                color: Qt.rgba(1, 1, 1, 0.08)
+                                color: Theme.tint(0.09)
                                 Rectangle {
                                     objectName: "stage-bar-fill"
                                     width: root.barsArmed ? Math.round(parent.width * (root.barsSettled ? liveFraction.value : Math.max(0, Math.min(1, modelData.fraction)))) : 0
@@ -1145,10 +1269,14 @@ VPage {
                             Layout.preferredWidth: stageRow.parent ? stageRow.parent.stageValueWidth : 48
                             Layout.minimumWidth: Math.min(stageGrid.stageValueWidth, stageRow.width * 0.54)
                             elide: Text.ElideRight
-                            text: modelData.measured ? modelData.ms.toFixed(1) + " ms" : qsTr("未测量")
+                            text: modelData.measured ? modelData.ms.toFixed(1) + " ms" : modelData.sdk ? qsTr("Inside SDK") : qsTr("Not measured")
                             HoverHandler { id: stageValueHover }
-                            ToolTip.visible: stageValueHover.hovered && modelData.measured
-                            ToolTip.text: qsTr("平均 ") + modelData.ms.toFixed(2) + " ms · P95 " + (modelData.p95 || 0).toFixed(2) + qsTr(" ms（最近一秒）")
+                            ToolTip.visible: stageValueHover.hovered && (modelData.measured || modelData.sdk === true)
+                            // Built only while hovered: modelData is a new map every snapshot.
+                            ToolTip.text: !stageValueHover.hovered ? ""
+                                : modelData.sdk && !modelData.measured
+                                ? qsTr("XeSS generates these frames inside its SDK, so Veyra cannot time this step on its own")
+                                : modelData.label + " · " + qsTr("Average ") + modelData.ms.toFixed(2) + " ms · P95 " + (modelData.p95 || 0).toFixed(2) + qsTr(" ms (last second)")
                             color: modelData.measured ? Theme.t1 : Theme.t3
                             font.family: Theme.fontMono
                             font.pixelSize: 11
@@ -1165,6 +1293,7 @@ VPage {
         Rectangle {
             id: meter3
             readonly property bool wide: width >= 380
+            clip: true
             Layout.fillWidth: true
             Layout.fillHeight: true
             Layout.preferredWidth: 230
@@ -1175,8 +1304,8 @@ VPage {
             ColumnLayout {
                 id: meter3Content
                 anchors.fill: parent
-                anchors.margins: 14
-                spacing: 6
+                anchors.margins: 12
+                spacing: 4
                 RowLayout {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
@@ -1184,34 +1313,91 @@ VPage {
                     ColumnLayout {
                         Layout.fillWidth: true
                         Layout.alignment: Qt.AlignTop
-                        spacing: 6
-                        VEyebrow { text: qsTr("帧率与节奏") }
+                        spacing: 4
+                        VEyebrow { text: qsTr("Frame rate and pacing") }
 
-                        // The submit rate is the headline, as an overlay such as RTSS shows
-                        // it: both count Present calls. Panel scanout is not measured, so
-                        // there is no separate display rate (it only ever said 未测). The
-                        // 1% low is the 99th-percentile present interval of the last 10 s.
+                        // Three compact columns: submit rate, true DXGI scanout rate, and
+                        // true scanout 1% low (never mixed with submission intervals).
                         RowLayout {
-                            spacing: 6
-                            Text {
-                                objectName: "fps-submit"
-                                text: veyra.submitFpsKnown ? veyra.submitFps.toFixed(1) : qsTr("未测")
-                                color: veyra.submitFpsKnown ? Theme.ok : Theme.t3
-                                font.family: Theme.fontMono
-                                font.pixelSize: 22
-                                font.weight: Font.DemiBold; font.variableAxes: Theme.axesDemiBold
+                            Layout.fillWidth: true
+                            spacing: 5
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                spacing: 1
+                                Text {
+                                    objectName: "fps-submit"
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    text: veyra.submitFpsKnown ? veyra.submitFps.toFixed(1) : qsTr("N/A")
+                                    color: veyra.submitFpsKnown ? Theme.t1 : Theme.t3
+                                    font.family: Theme.fontMono
+                                    font.pixelSize: 15
+                                    font.weight: Font.DemiBold; font.variableAxes: Theme.axesDemiBold
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    text: veyra.submitFpsLabel
+                                    color: Theme.t3
+                                    font.family: Theme.fontUi
+                                    font.pixelSize: 10
+                                }
                             }
-                            Text { text: veyra.submitFpsLabel + " fps"; color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 11 }
-                            Rectangle { implicitWidth: 1; implicitHeight: 12; color: Theme.stroke2 }
-                            Text {
-                                objectName: "fps-low1"
-                                text: veyra.submitLowFpsKnown ? veyra.submitLowFps.toFixed(1) : "—"
-                                color: Theme.t1
-                                font.family: Theme.fontMono
-                                font.pixelSize: 13
-                                font.weight: Font.DemiBold; font.variableAxes: Theme.axesDemiBold
+                            Rectangle { implicitWidth: 1; implicitHeight: 22; color: Theme.stroke2 }
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                spacing: 1
+                                HoverHandler { id: scanoutFpsHover }
+                                ToolTip.visible: scanoutFpsHover.hovered && veyra.scanoutFpsHint.length > 0
+                                ToolTip.text: veyra.scanoutFpsHint
+                                Text {
+                                    objectName: "fps-scanout"
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    text: veyra.scanoutFpsKnown ? veyra.scanoutFps.toFixed(1) : "—"
+                                    color: veyra.scanoutFpsKnown ? Theme.ok : Theme.t3
+                                    font.family: Theme.fontMono
+                                    font.pixelSize: 16
+                                    font.weight: Font.DemiBold; font.variableAxes: Theme.axesDemiBold
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    text: qsTr("Display")
+                                    color: Theme.t3
+                                    font.family: Theme.fontUi
+                                    font.pixelSize: 10
+                                }
                             }
-                            Text { text: qsTr("1% low"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 11 }
+                            Rectangle { implicitWidth: 1; implicitHeight: 22; color: Theme.stroke2 }
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                Layout.minimumWidth: 0
+                                spacing: 1
+                                HoverHandler { id: lowFpsHover }
+                                ToolTip.visible: lowFpsHover.hovered && veyra.scanoutLowFpsHint.length > 0
+                                ToolTip.text: veyra.scanoutLowFpsHint
+                                Text {
+                                    objectName: "fps-low1"
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    text: veyra.scanoutLowFpsKnown ? veyra.scanoutLowFps.toFixed(1) : "—"
+                                    color: veyra.scanoutLowFpsKnown ? Theme.t1 : Theme.t3
+                                    font.family: Theme.fontMono
+                                    font.pixelSize: 15
+                                    font.weight: Font.DemiBold; font.variableAxes: Theme.axesDemiBold
+                                }
+                                Text {
+                                    Layout.fillWidth: true
+                                    elide: Text.ElideRight
+                                    text: qsTr("1% low")
+                                    color: Theme.t3
+                                    font.family: Theme.fontUi
+                                    font.pixelSize: 10
+                                }
+                            }
                         }
                         // Frame-time line (design .spark): submit interval over the last
                         // 12 s, the dashed line is the source frame budget.
@@ -1224,6 +1410,7 @@ VPage {
                             readonly property var points: veyra.frameTimes
                             onPointsChanged: requestPaint()
                             onWidthChanged: requestPaint()
+                            Connections { target: Theme; function onPaletteNameChanged() { spark.requestPaint() } }
                             onPaint: {
                                 const g = getContext("2d"); g.reset()
                                 const pts = points || []
@@ -1234,7 +1421,7 @@ VPage {
                                 const pad = Math.max(0.5, (hi - lo) * 0.2); lo -= pad; hi += pad
                                 const y = v => height - 2 - (v - lo) / (hi - lo) * (height - 4)
                                 if (budget > 0) {
-                                    g.strokeStyle = Qt.rgba(1, 1, 1, 0.12); g.lineWidth = 1; g.setLineDash([3, 3])
+                                    g.strokeStyle = Theme.tint(0.14); g.lineWidth = 1; g.setLineDash([3, 3])
                                     g.beginPath(); g.moveTo(0, y(budget)); g.lineTo(width, y(budget)); g.stroke(); g.setLineDash([])
                                 }
                                 const x = i => i / 47 * width + (48 - pts.length) / 47 * width
@@ -1252,14 +1439,14 @@ VPage {
                             columns: 2
                             columnSpacing: 14
                             rowSpacing: 3
-                            Text { text: qsTr("进程内待呈现"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
+                            Text { text: qsTr("Waiting to present in-process"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
                             Text {
                                 Layout.fillWidth: true
-                                text: veyra.queuedFramesKnown ? veyra.queuedFrames.toFixed(0) + qsTr(" 帧") : qsTr("未测")
+                                text: veyra.queuedFramesKnown ? veyra.queuedFrames.toFixed(0) + qsTr(" frames") : qsTr("N/A")
                                 color: Theme.t1; font.family: Theme.fontMono; font.pixelSize: 12
                                 horizontalAlignment: Text.AlignRight
                             }
-                            Text { text: qsTr("跳过源帧"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
+                            Text { text: qsTr("Skipped source frames"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 12 }
                             Text {
                                 Layout.fillWidth: true
                                 text: String(veyra.skippedFrames)
@@ -1267,13 +1454,213 @@ VPage {
                                 horizontalAlignment: Text.AlignRight
                             }
                         }
-                        PerfOrbs { visible: !meter3.wide; size: 38; spacing: 6 }
+                        PerfOrbs { visible: !meter3.wide; size: 44; spacing: 8; onDiagnosticsRequested: root.requestDiagnostics() }
                     }
-                    PerfOrbs { visible: meter3.wide; size: 50; Layout.alignment: Qt.AlignVCenter }
+                    PerfOrbs { visible: meter3.wide; size: 50; Layout.alignment: Qt.AlignVCenter; onDiagnosticsRequested: root.requestDiagnostics() }
                 }
                 StatusSummary { Layout.fillWidth: true }
             }
         }
+    }
+
+    // Collapsed single-row telemetry bar (54 px): frees ~125-145 px of vertical
+    // viewport space while keeping FPS triad, signal/status, and all 3 PerfOrbs.
+    Rectangle {
+        id: metersCompactBar
+        objectName: "pro-meters-compact"
+        visible: !root.overlay && root.showMeters && root.metersCollapsed
+        anchors.left: vwrap.left
+        anchors.top: vwrap.bottom
+        anchors.topMargin: root.metersGap
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: 14
+        width: vwrap.width
+        radius: Theme.rCard
+        color: Theme.card
+        border.width: 1
+        border.color: Theme.stroke
+        clip: true
+
+        RowLayout {
+            anchors.fill: parent
+            anchors.leftMargin: 14
+            anchors.rightMargin: 12
+            anchors.topMargin: 5
+            anchors.bottomMargin: 5
+            spacing: 10
+
+            // 1. Core FPS triad: submit / true scanout / true 1% low avg.
+            RowLayout {
+                Layout.alignment: Qt.AlignVCenter
+                spacing: 8
+                ColumnLayout {
+                    spacing: 0
+                    Text {
+                        objectName: "pro-compact-fps-submit"
+                        text: veyra.submitFpsKnown ? veyra.submitFps.toFixed(1) : qsTr("N/A")
+                        color: veyra.submitFpsKnown ? Theme.t1 : Theme.t3
+                        font.family: Theme.fontMono
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold; font.variableAxes: Theme.axesDemiBold
+                    }
+                    Text {
+                        text: veyra.submitFpsLabel
+                        color: Theme.t3
+                        font.family: Theme.fontUi
+                        font.pixelSize: 9
+                    }
+                }
+                Rectangle { implicitWidth: 1; implicitHeight: 22; color: Theme.stroke2 }
+                ColumnLayout {
+                    spacing: 0
+                    HoverHandler { id: compactScanoutHover }
+                    ToolTip.visible: compactScanoutHover.hovered && veyra.scanoutFpsHint.length > 0
+                    ToolTip.text: veyra.scanoutFpsHint
+                    Text {
+                        objectName: "pro-compact-fps-scanout"
+                        text: veyra.scanoutFpsKnown ? veyra.scanoutFps.toFixed(1) : "—"
+                        color: veyra.scanoutFpsKnown ? Theme.ok : Theme.t3
+                        font.family: Theme.fontMono
+                        font.pixelSize: 14
+                        font.weight: Font.DemiBold; font.variableAxes: Theme.axesDemiBold
+                    }
+                    Text {
+                        text: qsTr("Display")
+                        color: Theme.t3
+                        font.family: Theme.fontUi
+                        font.pixelSize: 9
+                    }
+                }
+                Rectangle { implicitWidth: 1; implicitHeight: 22; color: Theme.stroke2 }
+                ColumnLayout {
+                    spacing: 0
+                    HoverHandler { id: compactLowHover }
+                    ToolTip.visible: compactLowHover.hovered && veyra.scanoutLowFpsHint.length > 0
+                    ToolTip.text: veyra.scanoutLowFpsHint
+                    Text {
+                        objectName: "pro-compact-fps-low1"
+                        text: veyra.scanoutLowFpsKnown ? veyra.scanoutLowFps.toFixed(1) : "—"
+                        color: veyra.scanoutLowFpsKnown ? Theme.t1 : Theme.t3
+                        font.family: Theme.fontMono
+                        font.pixelSize: 13
+                        font.weight: Font.DemiBold; font.variableAxes: Theme.axesDemiBold
+                    }
+                    Text {
+                        text: qsTr("1% low")
+                        color: Theme.t3
+                        font.family: Theme.fontUi
+                        font.pixelSize: 9
+                    }
+                }
+            }
+
+            Rectangle { implicitWidth: 1; implicitHeight: 28; color: Theme.stroke2 }
+
+            // 2. Signal summary + live status light.
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.minimumWidth: 0
+                Layout.alignment: Qt.AlignVCenter
+                spacing: 2
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Text {
+                        objectName: "pro-compact-signal"
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 0
+                        elide: Text.ElideRight
+                        font.family: Theme.fontMono
+                        font.pixelSize: 11
+                        color: Theme.t2
+                        text: {
+                            let parts = []
+                            if (veyra.sourceSummary.length > 0)
+                                parts.push(veyra.sourceSummary + " · " + veyra.sourceFps.toFixed(2))
+                            if (veyra.outputSummary.length > 0 && veyra.outputSummary !== veyra.sourceSummary)
+                                parts.push("→ " + veyra.outputSummary)
+                            if (veyra.colorStatus.length > 0)
+                                parts.push(veyra.colorStatus)
+                            if (veyra.displayRefreshHz > 0)
+                                parts.push((veyra.vrrState >= 4 ? "VRR " : "") + veyra.displayRefreshHz.toFixed(0) + " Hz")
+                            return parts.length > 0 ? parts.join(" · ") : "—"
+                        }
+                    }
+                    Item {
+                        visible: metersCompactBar.width >= 600
+                        implicitWidth: 18; implicitHeight: 18
+                        VButton {
+                            objectName: "pro-compact-display-refresh"
+                            anchors.fill: parent
+                            visible: !veyra.displayChecking
+                            icon: true; ghost: true; iconName: "refresh"; tip: qsTr("Refresh display state")
+                            onClicked: veyra.recheckDisplay()
+                        }
+                        VSpinner { anchors.centerIn: parent; visible: veyra.displayChecking }
+                    }
+                }
+                ProStatusLight {
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    maximumLines: 1
+                }
+            }
+
+            Rectangle {
+                visible: metersCompactBar.width >= 520
+                implicitWidth: 1; implicitHeight: 28; color: Theme.stroke2
+            }
+
+            // 3. All three live performance orbs preserved on the right.
+            PerfOrbs {
+                objectName: "pro-compact-perf-orbs"
+                visible: metersCompactBar.width >= 520
+                size: 36
+                showLabels: false
+                spacing: 8
+                Layout.alignment: Qt.AlignVCenter
+                onDiagnosticsRequested: root.requestDiagnostics()
+            }
+        }
+    }
+
+    // Center pull-tab straddling the top edge of the bottom telemetry panel
+    // (2 px clear below vwrap, never overlapping videoArea / native HWND).
+    Rectangle {
+        id: metersToggleTab
+        objectName: "pro-meters-toggle"
+        visible: !root.overlay && root.showMeters && !root.onboardingActive
+        z: 6
+        anchors.horizontalCenter: vwrap.horizontalCenter
+        anchors.top: vwrap.bottom
+        anchors.topMargin: 2
+        width: 54
+        height: 15
+        radius: 7.5
+        color: metersToggleHover.hovered ? Theme.card3 : Theme.card2
+        border.width: 1
+        border.color: metersToggleHover.hovered ? Theme.accent : Theme.stroke2
+        Behavior on color { ColorAnimation { duration: Theme.d(Theme.durFast) } }
+        Behavior on border.color { ColorAnimation { duration: Theme.d(Theme.durFast) } }
+
+        VIcon {
+            anchors.centerIn: parent
+            name: "down"
+            size: 11
+            color: metersToggleHover.hovered ? Theme.t1 : Theme.t2
+            rotation: root.metersCollapsed ? 180 : 0
+            Behavior on rotation { NumberAnimation { duration: Theme.d(180); easing.type: Easing.OutCubic } }
+        }
+        HoverHandler { id: metersToggleHover; cursorShape: Qt.PointingHandCursor }
+        TapHandler {
+            onTapped: veyra.setPreference("proMetersCollapsed", !root.metersCollapsed)
+        }
+        ToolTip.visible: metersToggleHover.hovered
+        ToolTip.delay: 300
+        ToolTip.text: root.metersCollapsed ? qsTr("Expand telemetry panel") : qsTr("Collapse telemetry panel")
+        Accessible.role: Accessible.Button
+        Accessible.name: root.metersCollapsed ? qsTr("Expand telemetry panel") : qsTr("Collapse telemetry panel")
+        Accessible.onPressAction: veyra.setPreference("proMetersCollapsed", !root.metersCollapsed)
     }
 
     // --- inspector (376px by default, rows 2-3) ----------------------------
@@ -1320,7 +1707,7 @@ VPage {
             width: 3
             height: 36
             radius: 1.5
-            color: inspectorSplit.pressed ? Theme.accent : Qt.rgba(1, 1, 1, 0.28)
+            color: inspectorSplit.pressed ? Theme.accent : Theme.tint(0.28)
             opacity: inspectorSplit.containsMouse || inspectorSplit.pressed ? 1 : 0
             Behavior on opacity { NumberAnimation { duration: Theme.d(150) } }
         }
@@ -1330,7 +1717,7 @@ VPage {
             delay: 600
             x: -implicitWidth - 6
             y: inspectorSplit.mouseY + 16
-            text: qsTr("拖动调整参数面板宽度 · 双击还原")
+            text: qsTr("Drag to resize the settings panel · double-click to reset")
         }
     }
     Rectangle {
@@ -1373,11 +1760,10 @@ VPage {
                 spacing: 2
                 Repeater {
                     model: [
-                        { id: "quality", label: qsTr("画质") },
-                        { id: "fg", label: qsTr("补帧") },
-                        { id: "color", label: qsTr("色彩") },
-                        { id: "audio", label: qsTr("声音") },
-                        { id: "display", label: qsTr("显示") }
+                        { id: "quality", label: qsTr("Quality") },
+                        { id: "fg", label: qsTr("Frame Gen") },
+                        { id: "color", label: qsTr("Color") },
+                        { id: "display", label: qsTr("Display") }
                     ]
                     delegate: Rectangle {
                         required property var modelData
@@ -1386,7 +1772,7 @@ VPage {
                         implicitHeight: Math.max(30, tabLabel.implicitHeight + 8)
                         radius: 9
                         color: root.tab === modelData.id ? Theme.card3
-                             : tabHover.hovered ? Qt.rgba(1, 1, 1, 0.04) : "transparent"
+                             : tabHover.hovered ? Theme.tint(0.05) : "transparent"
                         Behavior on color { ColorAnimation { duration: Theme.d(200) } }
                         Text {
                             id: tabLabel
@@ -1407,18 +1793,18 @@ VPage {
             }
 
             // .chainbar: the processing order, chips joined by arrows. Fixed order:
-            // 补帧 is always last and RTX Video HDR sits immediately before it.
+            // frame generation is always last and RTX Video HDR sits immediately before it.
             Rectangle {
                 Layout.fillWidth: true
                 Layout.leftMargin: 10
                 Layout.rightMargin: 10
                 implicitHeight: chainCol.implicitHeight + 20
                 objectName: "pro-processing-order"
-                // The design draws the chain bar on the 画质 tab only.
+                // The design draws the chain bar on the image quality tab only.
                 // Leave the controls a usable scroll area in short windows.
                 visible: root.tab === "quality" && insp.height >= 240
                 radius: 12
-                color: Qt.rgba(1, 1, 1, 0.03)
+                color: Theme.tint(0.03)
                 border.width: 1
                 border.color: Theme.stroke
                 ColumnLayout {
@@ -1428,8 +1814,17 @@ VPage {
                     spacing: 7
                     RowLayout {
                         Layout.fillWidth: true
-                        VEyebrow { text: qsTr("处理顺序"); Layout.fillWidth: true; Layout.minimumWidth: 0; wrapMode: Text.Wrap }
-                        Text { text: qsTr("点击定位"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 11 }
+                        spacing: 6
+                        VEyebrow { text: qsTr("Live Pipeline"); Layout.fillWidth: true; Layout.minimumWidth: 0; wrapMode: Text.Wrap }
+                        Text {
+                            readonly property bool hasBudget: veyra.chainTotalMsKnown === true && veyra.stageBudgetMs > 0
+                            readonly property real headroom: hasBudget ? (veyra.stageBudgetMs - veyra.chainTotalMs) : 0
+                            visible: hasBudget
+                            text: headroom >= 0 ? qsTr("%1 ms headroom").arg(headroom.toFixed(1)) : qsTr("Over budget +%1 ms").arg(Math.abs(headroom).toFixed(1))
+                            color: headroom < 0 ? Theme.err : headroom < 2.0 ? Theme.warn : Theme.ok
+                            font.family: Theme.fontMono; font.pixelSize: 11; font.weight: Font.Medium
+                        }
+                        Text { visible: !(veyra.chainTotalMsKnown === true && veyra.stageBudgetMs > 0); text: qsTr("Click to locate"); color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 11 }
                     }
                     Flow {
                         Layout.fillWidth: true
@@ -1445,16 +1840,18 @@ VPage {
                             Text {
                                 id: inChip
                                 anchors.centerIn: parent
-                                text: qsTr("输入")
+                                text: veyra.sourceSummary && veyra.sourceSummary.length > 0 ? veyra.sourceSummary : qsTr("Input")
                                 color: Theme.t3
                                 font.family: Theme.fontUi
-                                font.pixelSize: 12
+                                font.pixelSize: 11
                             }
                         }
                         Repeater {
                             model: root.processingOrder(veyra.chain, root.smartSrOrder)
                             delegate: Row {
                                 required property var modelData
+                                readonly property var nodeTiming: (veyra.nodeTimings || ({}))[String(modelData.id)] || ({})
+                                readonly property string msBadge: nodeTiming.state === "measured" ? (" " + Number(nodeTiming.ms).toFixed(1) + "ms") : ""
                                 spacing: 2
                                 Text { text: "→"; color: Theme.t3; font.pixelSize: 10; anchors.verticalCenter: parent.verticalCenter }
                                 Rectangle {
@@ -1463,21 +1860,32 @@ VPage {
                                     radius: 99
                                     color: Theme.card3
                                     border.width: 1
-                                    border.color: Theme.stroke
+                                    border.color: nodeTiming.state === "failed" ? Theme.err : Theme.stroke
                                     opacity: modelData.enabled ? 1.0 : 0.4
                                     Text {
                                         id: chipLabel
                                         anchors.centerIn: parent
-                                        text: modelData.label
+                                        text: modelData.label + parent.parent.msBadge
                                         color: Theme.t1
                                         font.family: Theme.fontUi
-                                        font.pixelSize: 12
+                                        font.pixelSize: 11
                                         font.strikeout: !modelData.enabled
                                     }
                                     HoverHandler { cursorShape: Qt.PointingHandCursor }
                                     TapHandler { gesturePolicy: TapHandler.WithinBounds; onTapped: root.locateNode(modelData) }
                                 }
                             }
+                        }
+                    }
+                    RowLayout {
+                        Layout.fillWidth: true
+                        spacing: 6
+                        visible: (veyra.flowBackend || "").length > 0
+                        Text {
+                            visible: (veyra.flowBackend || "").length > 0
+                            text: qsTr("Flow: ") + (veyra.flowBackend || "")
+                            color: Theme.t3; font.family: Theme.fontUi; font.pixelSize: 11
+                            Layout.fillWidth: true; elide: Text.ElideRight
                         }
                     }
                 }
@@ -1507,7 +1915,7 @@ VPage {
                     x: 10
                     spacing: 6
 
-                    // --- 画质 -------------------------------------------------
+                    // --- image quality --------------------------------------------------
                     ColumnLayout {
                         id: qualityCol
                         Layout.fillWidth: true
@@ -1522,8 +1930,8 @@ VPage {
                             Layout.fillWidth: true
                             glyph: "sparkles"
                             hue: "#62CDB7"
-                            title: qsTr("视频降噪")
-                            summary: veyra.videoDenoiseEnabled ? qsTr("已开启") : qsTr("已关闭")
+                            title: qsTr("Video denoise")
+                            summary: veyra.videoDenoiseEnabled ? qsTr("On") : qsTr("Off")
                             on: !!veyra.videoDenoiseEnabled
                             onToggled: checked => veyra.videoDenoiseEnabled = checked
 
@@ -1542,8 +1950,8 @@ VPage {
                             Layout.fillWidth: true
                             glyph: "type"
                             hue: "#7FD4FF"
-                            title: qsTr("抗锯齿")
-                            summary: veyra.antiAliasEnabled ? veyra.antiAliasParams.summary : qsTr("已关闭")
+                            title: qsTr("Anti-aliasing")
+                            summary: veyra.antiAliasEnabled ? veyra.antiAliasParams.summary : qsTr("Off")
                             on: veyra.antiAliasEnabled
                             onToggled: on => veyra.antiAliasEnabled = on
                             AntiAliasEditor {
@@ -1560,21 +1968,28 @@ VPage {
                             Layout.fillWidth: true
                             glyph: "sparkles"
                             hue: "#4F7BFF"
-                            title: qsTr("超分辨率")
+                            title: qsTr("AI Super Resolution")
                             switchAvailable: Support.available(veyra, "sr")
-                            summary: !switchAvailable ? Support.reason(veyra, "sr") : (veyra.srEnabled ? (veyra.srBackendChoices?.find(o => o.id === veyra.srAlgorithmOf(veyra.videoSrQuality))?.label || qsTr("RTX 视频超分")) : qsTr("已关闭"))
+                            headerActions: VTag {
+                                visible: veyra.running === true && veyra.applying !== true && veyra.srEnabled === true && veyra.srActive === false
+                                text: veyra.srUnscaled4kNotice === true ? qsTr("Source is already 4K — no upscaling applied") : qsTr("Bypassed (Inactive)")
+                                kind: "warn"
+                            }
+                            summary: !switchAvailable ? Support.reason(veyra, "sr") : (veyra.srEnabled ? (veyra.srBackendChoices?.find(o => o.id === veyra.srAlgorithmOf(veyra.videoSrQuality))?.label || qsTr("RTX Video Super Resolution")) : qsTr("Off"))
                                      + " · " + veyra.srTargetLabel
-                                     + (supersampleShown ? "→" + (veyra.srOutput === 1 ? qsTr("片源尺寸") : ["", "", "2K", "4K", "5K", "6K", "7K"][veyra.srOutput]) : "")
+                                     + (supersampleShown ? "→" + (veyra.srOutput === 1 ? qsTr("Source size") : ["", "", "2K", "4K", "5K", "6K", "7K"][veyra.srOutput]) : "")
                                      + (dualShown ? "→" + (veyra.srPrescale >= 150 ? (veyra.srPrescale - 100) + "%" : ["", "720p", "900p", "1080p", "1440p"][veyra.srPrescale]) + "→" + ["", "2K", "4K", "8K", "5K", "6K", "7K"][veyra.dualSrTargetIndex] : "")
                                      + (rtxVideoSr ? " · " + veyra.srQualityLabel(veyra.videoSrQuality, false) + (dualShown ? " / " + secondLabel : "")
-                                        : dualShown ? " · " + qsTr("第二次 %1").arg(secondLabel) : "")
+                                        : dualShown ? " · " + qsTr("second pass %1").arg(secondLabel) : "")
                             // Base target, then the supersample shrink (RTX Video SR), or the double SR
                             // reduction and second target while double SR is on (any algorithm), then the
                             // tier and the second algorithm. Each kept value is hidden while its mode is off.
                             readonly property bool rtxVideoSr: veyra.srAlgorithmOf(veyra.videoSrQuality).startsWith("rtx")
-                            readonly property bool supersampleShown: !veyra.dualSrEnabled && veyra.srOutput > 0 && rtxVideoSr
-                            readonly property bool dualShown: veyra.dualSrEnabled && veyra.srPrescale > 0
-                            // "高码率 超高" for an RTX family, the algorithm name for DLSS SR / FSR.
+                            readonly property bool deblur: veyra.srAlgorithmOf(veyra.videoSrQuality) === "rtx-db"
+                            readonly property bool supersampleShown: !deblur && !veyra.dualSrEnabled && veyra.srOutput > 0 && rtxVideoSr
+                            readonly property bool dualShown: !deblur && veyra.dualSrEnabled && veyra.srPrescale > 0
+                                && veyra.srAlgorithmOf(veyra.dualSrQuality) !== "rtx-db"
+                            // "High bit rate ultra high" for an RTX family, the algorithm name for DLSS SR / FSR.
                             readonly property string secondLabel: veyra.srQualityLabel(veyra.dualSrQuality, true)
                                 || veyra.srBackendChoices?.find(o => o.id === veyra.srAlgorithmOf(veyra.dualSrQuality))?.label || ""
                             on: veyra.srEnabled
@@ -1582,7 +1997,7 @@ VPage {
                             onToggled: on => veyra.srEnabled = on
 
                             VRow {
-                                label: qsTr("超分算法")
+                                label: qsTr("Upscaling algorithm")
                                 VSelect {
                                     objectName: "list-sr-backend"
                                     implicitWidth: 210 // the RTX Video SR family names need more than the default 150
@@ -1593,10 +2008,10 @@ VPage {
                                 }
                             }
                             VRow {
-                                label: qsTr("DLSS 模型")
-                                hint: qsTr("K 保留原有模型；M、L 为 DLSS 4.5。L 针对较低输入分辨率，实际画质与耗时取决于片源。")
+                                label: qsTr("DLSS model")
+                                hint: qsTr("K retains the original model; M and L use DLSS 4.5. L targets lower input resolutions. Quality and processing time depend on the source.")
                                 // Also the model of a DLSS SR second pass under double SR.
-                                visible: veyra.videoSrQuality === 0 || (veyra.dualSrEnabled && veyra.dualSrQuality === 0)
+                                visible: veyra.videoSrQuality === 0 || (srCard.dualShown && veyra.dualSrQuality === 0)
                                 enabled: Support.available(veyra, "sr0")
                                 VSelect {
                                     objectName: "list-dlss-sr-model"
@@ -1620,17 +2035,17 @@ VPage {
                             hue: "#E58BD9"
                             title: "RTX Video HDR"
                             switchAvailable: Support.available(veyra, "video-hdr")
-                            summary: !switchAvailable ? Support.reason(veyra, "video-hdr") : veyra.videoHdr ? (veyra.videoHdrStatus.length > 0 ? veyra.videoHdrStatus : qsTr("已开启")) : qsTr("已关闭")
+                            summary: !switchAvailable ? Support.reason(veyra, "video-hdr") : veyra.videoHdr ? (veyra.videoHdrStatus.length > 0 ? veyra.videoHdrStatus : qsTr("On")) : qsTr("Off")
                             on: veyra.videoHdr
                             onToggled: on => veyra.videoHdr = on
                             // RTX Video HDR is an SDR -> HDR stage: an HDR source
                             // keeps the native HDR path (and the HDR brightness
                             // management), so there is no "convert HDR sources" switch.
                             Repeater {
-                                model: [{key:"contrast",label:qsTr("对比度"),from:0,to:200,def:125},
-                                        {key:"saturation",label:qsTr("饱和度"),from:0,to:200,def:75},
-                                        {key:"middleGray",label:qsTr("中灰"),from:10,to:100,def:44},
-                                        {key:"peakNits",label:qsTr("峰值亮度 (nit)"),from:400,to:2000,def:1000}]
+                                model: [{key:"contrast",label:qsTr("Contrast"),from:0,to:200,def:125},
+                                        {key:"saturation",label:qsTr("Saturation"),from:0,to:200,def:75},
+                                        {key:"middleGray",label:qsTr("Mid gray"),from:10,to:100,def:44},
+                                        {key:"peakNits",label:qsTr("Peak brightness (nit)"),from:400,to:2000,def:1000}]
                                 delegate: VRow {
                                     required property var modelData
                                     enabled: Support.available(veyra, "video-hdr")
@@ -1657,7 +2072,7 @@ VPage {
                         }
 
                         // .stage: one NR card, its layers inside (pages-pro.js nrStage):
-                        // "N 层依次处理 · 每层参数独立", a bar per layer lit when it
+                        // "N layers are processed in sequence · Each layer has independent parameters", a bar per layer lit when it
                         // runs, the add button at the bottom of the stage.
                         VAccordion {
                             id: nrStage
@@ -1665,8 +2080,8 @@ VPage {
                             Layout.fillWidth: true
                             glyph: "wand"
                             hue: Theme.accent
-                            title: qsTr("NR 画面增强")
-                            summary: veyra.nrLayers.length > 0 ? veyra.nrLayers.length + qsTr(" 层依次处理 · 每层参数独立") : qsTr("未添加 NR 层")
+                            title: qsTr("AI Picture Enhance (NR)")
+                            summary: veyra.nrLayers.length > 0 ? veyra.nrLayers.length + qsTr(" layers in sequence · each with its own settings") : qsTr("No NR layer added")
                             // Master switch (field request 2026-10-02): every layer off
                             // at once; on again brings back the layers that were on.
                             enabledSwitch: veyra.nrLayers.length > 0
@@ -1677,7 +2092,12 @@ VPage {
                             onToggled: on => veyra.setAllNrEnabled(on)
                             open: true
                             headerActions: [
-                                VTag { text: qsTr("实验"); kind: "exp" },
+                                VTag {
+                                    visible: veyra.running === true && veyra.applying !== true && veyra.nrAnyEnabled === true && veyra.nrActive === false
+                                    text: qsTr("Inactive")
+                                    kind: "warn"
+                                },
+                                VTag { text: qsTr("Experimental"); kind: "exp" },
                                 Row {
                                     objectName: "list-nr-count"
                                     spacing: 3
@@ -1686,12 +2106,69 @@ VPage {
                                         delegate: Rectangle {
                                             required property var modelData
                                             width: 14; height: 4; radius: 3
-                                            color: modelData.enabled ? Theme.accent : Qt.rgba(1, 1, 1, 0.18)
+                                            color: modelData.enabled ? Theme.accent : Theme.tint(0.18)
                                             Behavior on color { ColorAnimation { duration: Theme.d(200) } }
                                         }
                                     }
                                 }
                             ]
+                            // AMD NR's first start on an RX 7000 translates every GPU
+                            // kernel (minutes on a GPU the shipped cache does not cover).
+                            // After a few seconds of waiting, say so, count the wait and
+                            // offer to go on without NR; a warm start never shows it.
+                            Rectangle {
+                                id: nrWarmup
+                                objectName: "list-nr-warmup"
+                                readonly property bool amdNrOn: veyra.nrLayers.some(l => l.enabled && l.runtime === 4)
+                                readonly property bool active: amdNrOn && (veyra.nrPreparing === true || veyra.captureEnhancementLoading === true)
+                                property int seconds: 0
+                                onActiveChanged: seconds = 0
+                                Timer { interval: 1000; repeat: true; running: nrWarmup.active; onTriggered: nrWarmup.seconds++ }
+                                visible: active && seconds >= 3
+                                Layout.fillWidth: true
+                                Layout.topMargin: 4
+                                implicitHeight: warmupCol.implicitHeight + 20
+                                radius: 10
+                                color: Theme.accentSoft
+                                border.width: 1
+                                border.color: Theme.accentGlow
+                                ColumnLayout {
+                                    id: warmupCol
+                                    anchors.left: parent.left
+                                    anchors.right: parent.right
+                                    anchors.top: parent.top
+                                    anchors.margins: 10
+                                    spacing: 6
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 8
+                                        VSpinner {}
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: qsTr("Preparing AMD NR · waiting %1").arg(veyra.formatTime(nrWarmup.seconds))
+                                            color: Theme.t1
+                                            font.family: Theme.fontUi
+                                            font.pixelSize: Theme.fsSmall
+                                            font.weight: Font.DemiBold; font.variableAxes: Theme.axesDemiBold
+                                            elide: Text.ElideRight
+                                        }
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        text: qsTr("The first start may compile the GPU kernels for this graphics card, which can take a few minutes. NR turns on by itself when it is done; later starts take about a second. Until then the picture is shown without NR.")
+                                        color: Theme.t2
+                                        font.family: Theme.fontUi
+                                        font.pixelSize: Theme.fsSmall
+                                        wrapMode: Text.WordWrap
+                                    }
+                                    VButton {
+                                        objectName: "list-nr-warmup-off"
+                                        text: qsTr("Continue without NR")
+                                        ghost: true
+                                        onClicked: veyra.setAllNrEnabled(false)
+                                    }
+                                }
+                            }
                             Repeater {
                                 // Numeric count preserves delegates during slider edits.
                                 model: veyra.nrLayers.length
@@ -1706,7 +2183,12 @@ VPage {
                                     onEdited: (nodeIndex,key,amount) => veyra.setNrLayerParameter(nodeIndex,key,amount)
                                     onEnabledEdited: (nodeIndex,enabled) => veyra.setEffectEnabled(nodeIndex,enabled)
                                     onDuplicateRequested: nodeIndex => { root.markPop(layerNumber + 1); root.selectedEffect = veyra.duplicateNrLayer(nodeIndex) }
-                                    onRemoveRequested: nodeIndex => layerCard.bye(() => veyra.removeEffect(nodeIndex))
+                                    onRemoveRequested: nodeIndex => {
+                                        if (layerCard.layerData.stackRequired) veyra.removeEffect(nodeIndex)
+                                        else root.confirmRemoveLayer(layerCard,
+                                            () => layerCard.bye(() => veyra.removeEffect(nodeIndex)))
+                                    }
+                                    onResetRequested: nodeIndex => destroyConfirm.askReset(layerCard.title, () => veyra.resetNrLayer(nodeIndex))
                                     onOrderEdited: enabled => veyra.lowLatency = enabled
                                 }
                             }
@@ -1716,9 +2198,19 @@ VPage {
                             AddLayerButton {
                                 objectName: "list-nr-add"
                                 full: veyra.nrLayers.length >= 4
-                                label: qsTr("+  添加 NR 层")
-                                note: full ? qsTr("（最多 4 层）") : qsTr("（加在 NR ") + veyra.nrLayers.length + qsTr(" 之后 · 最多 4 层）")
+                                label: qsTr("+  Add NR layer")
+                                note: full ? qsTr(" (max 4 layers)") : qsTr(" (added after NR ") + veyra.nrLayers.length + qsTr(" · max 4 layers)")
                                 onAdd: { root.markPop(veyra.nrLayers.length + 1); root.selectedEffect = veyra.addEffect("nr") }
+                            }
+                            AddLayerButton {
+                                objectName: "list-nr-stack-add"
+                                readonly property bool hasBase: veyra.nrLayers.some(layer => layer.enabled && !layer.residualStack)
+                                full: veyra.nrLayers.length >= 4 || !hasBase
+                                label: qsTr("+  Add NR residual layer")
+                                note: veyra.nrLayers.length >= 4 ? qsTr(" (max 4 layers)")
+                                      : !hasBase ? " (" + qsTr("Enable the base NR layer above first") + ")"
+                                      : qsTr(" (added after NR ") + veyra.nrLayers.length + qsTr(" · max 4 layers)")
+                                onAdd: { root.markPop(veyra.nrLayers.length + 1); root.selectedEffect = veyra.addEffect("nr", true) }
                             }
 
                             // Global NR options sit inside the NR stage, beside its layers
@@ -1731,28 +2223,29 @@ VPage {
                                 Layout.fillWidth: true
                                 Layout.topMargin: 4
                                 visible: veyra.nodeMode === 0
-                                title: qsTr("输出稳定器 · 抗闪烁")
+                                title: qsTr("Output stabilizer · anti-flicker")
                                 glyph: "shield"; hue: Theme.accent
                                 summary: veyra.nrHoldStrength > 0
-                                         ? qsTr("已开启 · 强度 ") + Math.round(veyra.nrHoldStrength * 100) + "%"
-                                         : qsTr("默认关闭 · 只稳住没变化的画面，动的地方不拖影")
+                                         ? qsTr("On · strength ") + Math.round(veyra.nrHoldStrength * 100) + "%"
+                                         : qsTr("Off by default · only steadies parts of the picture that do not change; moving parts do not smear")
                                 on: veyra.nrHoldStrength > 0
                                 onToggled: on => veyra.nrHoldStrength = on ? 0.8 : 0
                                 Text {
                                     Layout.fillWidth: true
-                                    text: qsTr("比较源画面与上一帧：没有明显变化的像素沿用上一帧输出，明显变化的位置直接用新结果。") +
-                                          qsTr("不重投影、不用光流，所以运动区域不会拖影。放在最后一层 NR 之后、超分与补帧之前。")
+                                    text: qsTr("Compares the source with the previous frame: pixels without a clear change reuse the previous output; clearly changed areas take the new result directly.") +
+                                          qsTr("No reprojection and no optical flow, so moving areas do not smear. Runs after the last NR layer, before super resolution and frame generation.")
                                     wrapMode: Text.WordWrap
                                     color: Theme.t3
                                     font.family: Theme.fontUi; font.pixelSize: 11
                                 }
                                 VRow {
-                                    label: qsTr("稳定强度")
-                                    hint: qsTr("越高越稳，过高会显得发闷")
+                                    label: qsTr("Stabilization strength")
+                                    hint: qsTr("Higher is steadier; too high looks dull")
                                     visible: veyra.nrHoldStrength > 0
                                     value: Math.round(veyra.nrHoldStrength * 100) + "%"
                                     VSlider {
                                         objectName: "list-hold-strength"
+                                        valueFromModel: true // the model keeps its binding after user input
                                         implicitWidth: 110
                                         from: 0.1; to: 1.0; inputScale: 100
                                         value: veyra.nrHoldStrength
@@ -1760,12 +2253,13 @@ VPage {
                                     }
                                 }
                                 VRow {
-                                    label: qsTr("变化容差")
-                                    hint: qsTr("越小越敏感，越大稳得越多")
+                                    label: qsTr("Change tolerance")
+                                    hint: qsTr("Smaller is more sensitive; larger holds more steady")
                                     visible: veyra.nrHoldStrength > 0
                                     value: Number(veyra.nrHoldTolerance).toFixed(3)
                                     VSlider {
                                         objectName: "list-hold-tolerance"
+                                        valueFromModel: true // the model keeps its binding after user input
                                         implicitWidth: 110
                                         inputDecimals: 3
                                         from: 0.005; to: 0.10
@@ -1783,39 +2277,49 @@ VPage {
                                 Layout.fillWidth: true
                                 Layout.topMargin: 4
                                 visible: veyra.nodeMode === 0
-                                title: qsTr("NR 自动推理复用")
+                                title: qsTr("AI Enhance Power-Saver (Frame Reuse)")
                                 glyph: "zap"; hue: Theme.accent
                                 summary: veyra.nrReuseMode === 0
-                                         ? qsTr("默认关闭 · 跟不上时让部分帧沿用上一帧的 NR 结果")
+                                         ? qsTr("Off by default · reuses the previous frame on calm scenes to save up to 30–50% GPU time")
                                          : veyra.nrReuseStatus.length > 0 ? veyra.nrReuseStatus
-                                         : veyra.nrReuseMode === 1 ? qsTr("已开启 · 自动")
-                                         : qsTr("已开启 · 每 ") + veyra.nrReuseMode + qsTr(" 帧复用 1 帧")
+                                         : veyra.nrReuseMode === 1 ? qsTr("On · automatic")
+                                         : qsTr("On · 1 reused in every ") + veyra.nrReuseMode + qsTr(" frames")
                                 on: veyra.nrReuseMode !== 0
                                 onToggled: on => veyra.nrReuseMode = on ? 1 : 0
                                 Text {
                                     Layout.fillWidth: true
-                                    text: qsTr("只在实时预览生效：被复用的帧不跑 NR 推理，改用上一帧的 NR 变化按光流对齐后叠加，下一帧一定重新推理；对不齐的地方显示原画面。") +
-                                          qsTr("导出、暂停单帧和图片照常逐帧完整推理。目前支持英伟达 NR、SDR 和列表模式。")
+                                    text: qsTr("Reuses the previous frame's AI enhancement aligned by motion on calm scenes to cut GPU load. Great for 60+ fps or 4K drops; turn off if fast camera whips show trails. Exports and paused frames always run full per-frame inference.")
                                     wrapMode: Text.WordWrap
                                     color: Theme.t3
                                     font.family: Theme.fontUi; font.pixelSize: 11
                                 }
                                 VRow {
-                                    label: qsTr("复用方式")
-                                    hint: qsTr("自动：只在跟不上时复用，最多每 2 帧复用 1 帧；手动：固定比例")
+                                    label: qsTr("Reuse mode")
+                                    hint: qsTr("Auto activates only when GPU falls behind; manual saves GPU at a fixed ratio")
                                     visible: veyra.nrReuseMode !== 0
                                     VSelect {
                                         objectName: "list-nr-reuse-mode"
                                         implicitWidth: 210
                                         options: [
-                                            { id: "1", label: qsTr("自动") },
-                                            { id: "2", label: qsTr("手动 1/2 · 每 2 帧复用 1 帧") },
-                                            { id: "3", label: qsTr("手动 1/3 · 每 3 帧复用 1 帧") },
-                                            { id: "4", label: qsTr("手动 1/4 · 每 4 帧复用 1 帧") }
+                                            { id: "1", label: qsTr("Auto (Recommended)") },
+                                            { id: "2", label: qsTr("Manual 1/2 · reuse 1 frame in 2") },
+                                            { id: "3", label: qsTr("Manual 1/3 · reuse 1 frame in 3") },
+                                            { id: "4", label: qsTr("Manual 1/4 · reuse 1 frame in 4") }
                                         ]
                                         value: (options.find(o => o.id === String(veyra.nrReuseMode)) || options[0]).label
                                         onPicked: id => veyra.nrReuseMode = Number(id)
                                     }
+                                }
+                            }
+
+                            VRow {
+                                visible: veyra.nodeMode === 0 && veyra.opticalFlowChoice === 1
+                                label: qsTr("AMD Optical Flow Performance Mode")
+                                hint: qsTr("Halves optical-flow resolution to noticeably cut 4K frame drops when running NR (synced with FG page)")
+                                VSwitch {
+                                    objectName: "list-nr-amd-half-shortcut"
+                                    checked: veyra.amdFlowHalf
+                                    onToggled: checked => veyra.amdFlowHalf = checked
                                 }
                             }
 
@@ -1824,9 +2328,9 @@ VPage {
                                 Layout.fillWidth: true
                                 Layout.topMargin: 4
                                 visible: veyra.nodeMode===0
-                                title: qsTr("NR 全局保护区域")
+                                title: qsTr("NR global protected areas")
                                 glyph: "shield"; hue: Theme.accent
-                                summary: qsTr("区域内排除所有 NR 层")
+                                summary: qsTr("Exclude every NR layer inside the regions")
                                 on: veyra.protectionEnabled
                                 onToggled: on=>veyra.protectionEnabled=on
                                 MaskEditor { namePrefix: "list-protection" }
@@ -1842,17 +2346,17 @@ VPage {
                             Layout.fillWidth: true
                             glyph: "heart"
                             hue: "#FF8FBF"
-                            title: qsTr("美颜")
-                            summary: veyra.beautyLayers.length === 0 ? qsTr("未添加美颜层 · 人脸原画保护与磨皮")
-                                     : !veyra.beautyAnyEnabled ? qsTr("已关闭")
+                            title: qsTr("Beauty")
+                            summary: veyra.beautyLayers.length === 0 ? qsTr("No beauty layer · original face restore and skin smoothing")
+                                     : !veyra.beautyAnyEnabled ? qsTr("Off")
                                      : veyra.beautyStatus.length > 0 ? veyra.beautyStatus
-                                     : veyra.beautyLayers.length + qsTr(" 层依次处理")
+                                     : veyra.beautyLayers.length + qsTr(" layers in sequence")
                             enabledSwitch: veyra.beautyLayers.length > 0
                             switchObjectName: "list-beauty-master"
                             on: veyra.beautyAnyEnabled
                             bypassed: veyra.beautyLayers.length > 0 && !veyra.beautyAnyEnabled
                             onToggled: on => veyra.setAllBeautyEnabled(on)
-                            headerActions: VTag { text: qsTr("实验"); kind: "exp" }
+                            headerActions: VTag { text: qsTr("Experimental"); kind: "exp" }
                             Repeater {
                                 model: veyra.beautyLayers.length
                                 delegate: BeautyLayerCard {
@@ -1866,8 +2370,8 @@ VPage {
                             AddLayerButton {
                                 objectName: "list-beauty-add"
                                 full: veyra.beautyLayers.length >= 6
-                                label: qsTr("+  添加美颜层")
-                                note: full ? qsTr("（最多 6 层）") : qsTr("（新层默认关闭 · 最多 6 层）")
+                                label: qsTr("+  Add beauty layer")
+                                note: full ? qsTr(" (max 6 layers)") : qsTr(" (new layers start off · max 6 layers)")
                                 onAdd: { root.markBeautyPop(veyra.beautyLayers.length + 1); root.selectedEffect = veyra.addEffect("beauty") }
                             }
                             // The detection every layer shares, drawn once for the group.
@@ -1898,9 +2402,9 @@ VPage {
                         }
                     }
 
-                    // --- 补帧 -------------------------------------------------
-                    // pages-pro.js fg tab: one 补帧 card with its switch ("始终在所有
-                    // 画质效果之后"), the optical-flow and presentation groups nested
+                    // --- frame generation --------------------------------------------------
+                    // pages-pro.js fg tab: one frame generation card with its switch ("always on all
+                    // image quality After the effect"), the optical-flow and presentation groups nested
                     // as sub-panels. Backend choices share the node editor's
                     // bridge contract; FSR 4 requests never silently become 3.1.
                     ColumnLayout {
@@ -1910,8 +2414,6 @@ VPage {
                         visible: root.tab === "fg"
                         objectName: "list-fg-group"
 
-                        HudProtectControl { objectName: "list-hud-protect"; namePrefix: "list" }
-
                         VAccordion {
                             id: fgCard
                             objectName: "list-fg-card"
@@ -1920,18 +2422,32 @@ VPage {
                             Layout.fillWidth: true
                             glyph: "layers"
                             hue: "#3DDC84"
-                            title: qsTr("补帧")
-                            summary: qsTr("始终在所有画质效果之后") + (veyra.fgEnabled
+                            title: qsTr("AI Frame Generation")
+                            summary: !switchAvailable ? Support.reason(veyra, "frame-generation") :
+                                     qsTr("Always after every picture effect") + (veyra.fgEnabled
                                      ? " · " + veyra.fgMultiplier + "X " + Support.fgBackendShortLabel(backendOption)
-                                     : qsTr(" · 已关闭"))
+                                     : qsTr(" · off"))
                             switchObjectName: "list-fg-enabled"
-                            switchAvailable: Support.available(veyra, "frame-generation")
+                            switchAvailable: veyra.fgEnabled || Support.available(veyra, "frame-generation")
+                            headerActions: Row {
+                                spacing: 4
+                                VTag {
+                                    visible: (veyra.fgEffectiveBadge || "").length > 0
+                                    text: veyra.fgEffectiveBadge || ""
+                                    kind: "warn"
+                                }
+                                VTag {
+                                    visible: veyra.running === true && veyra.applying !== true && veyra.fgEnabled === true && veyra.fgActive === false
+                                    text: qsTr("Inactive")
+                                    kind: "warn"
+                                }
+                            }
                             on: veyra.fgEnabled
                             onToggled: on => veyra.fgEnabled = on
                             open: true
 
                             VRow {
-                                label: qsTr("补帧方式")
+                                label: qsTr("Frame generation method")
                                 hint: veyra.fgProviderText
                                 VSelect {
                                     id: fgBackendSelect
@@ -1944,15 +2460,22 @@ VPage {
                             }
                             AnrDownloadRow {}
                             VRow {
-                                label: qsTr("补帧运动来源")
+                                label: qsTr("Frame generation motion source")
                                 visible: veyra.fgBackendName !== "vfg"
-                                hint: qsTr("XeSS 默认零运动；FSR 仍有自身的光流计算")
-                                VSeg { objectName: "list-fg-motion"; options: [{id:"0",label:qsTr("零运动")},{id:"1",label:qsTr("光流")}]; current: String(veyra.fgMotionSource); onPicked: id => veyra.fgMotionSource = Number(id) }
+                                hint: veyra.amdFlowObjectForcesMotion ? qsTr("AMD foreground stabilization selects optical flow") :
+                                    qsTr("XeSS uses zero motion by default; FSR still computes its own optical flow")
+                                VSeg {
+                                    objectName: "list-fg-motion"
+                                    enabled: !veyra.amdFlowObjectForcesMotion
+                                    options: [{id:"0",label:qsTr("Zero motion")},{id:"1",label:qsTr("Optical flow")}]
+                                    current: String(veyra.fgMotionSource)
+                                    onPicked: id => veyra.fgMotionSource = Number(id)
+                                }
                             }
                             VRow {
-                                label: qsTr("倍率")
-                                // 档位与作者原版一致（只有数字档）；自动选择由下方独立开关控制。
-                                hint: veyra.fgDisplayHint.length > 0 ? veyra.fgDisplayHint : veyra.fgMaxMultiplier + qsTr("X 为上限")
+                                label: qsTr("Multiplier")
+                                // The gears are consistent with the author's original version (only digital gears); automatic selection is controlled by an independent switch below.
+                                hint: veyra.fgDisplayHint.length > 0 ? veyra.fgDisplayHint : veyra.fgMaxMultiplier + qsTr("X is the cap")
                                 hintColor: veyra.fgDisplayHint.length > 0 ? Theme.warn : Theme.t3
                                 VSeg {
                                     visible: veyra.fgBackendName !== "vfg"
@@ -1969,7 +2492,26 @@ VPage {
                                 }
                             }
                             VRow {
-                                label: qsTr("DLSS 性能模式")
+                                label: qsTr("Performance Optimized")
+                                visible: veyra.fgBackendName === "vfg"
+                                enabled: !veyra.vfgPerfOptimizedLocked && veyra.vfgPerfOptimizedAvailable
+                                opacity: enabled ? 1 : 0.72
+                                hint: veyra.vfgPerfOptimizedLocked
+                                    ? qsTr("AMD GPUs always use Performance Optimized mode (DirectML + HLSL cache engine) and cannot disable it")
+                                    : !veyra.vfgPerfOptimizedAvailable
+                                        ? qsTr("DirectML / ONNX Runtime components not found; automatically falling back to original CUDA VFG")
+                                        : veyra.vfgPerfOptimized
+                                            ? qsTr("On by default · High/Medium use the DirectML + HLSL cached engine (much faster at 3X+, native flow resolution scaling with zero binary patching); turn off to revert to original CUDA VFG")
+                                            : qsTr("Off · Currently using original NVIDIA CUDA VFG; enable to accelerate High/Medium with the DirectML + HLSL cached engine")
+                                VSwitch {
+                                    objectName: "list-vfg-perf-optimized"
+                                    checked: veyra.vfgPerfOptimized
+                                    enabled: !veyra.vfgPerfOptimizedLocked && veyra.vfgPerfOptimizedAvailable
+                                    onToggled: checked => veyra.vfgPerfOptimized = checked
+                                }
+                            }
+                            VRow {
+                                label: qsTr("DLSS performance mode")
                                 visible: veyra.fgBackendName === "dlss"
                                 enabled: veyra.dlssgLiteAvailable
                                 opacity: enabled ? 1 : 0.5
@@ -1981,57 +2523,225 @@ VPage {
                                 }
                             }
                             VRow {
-                                label: qsTr("VFG 质量")
+                                label: qsTr("VFG Quality")
                                 visible: veyra.fgBackendName === "vfg"
-                                hint: qsTr("高质量更耗时；混合档：每对原帧的中间帧用前一档，其余用后一档")
+                                hint: veyra.vfgPerfOptimizedLocked
+                                    ? qsTr("AMD GPUs currently support VFG High and Medium tiers (DirectML + HLSL Perf Optimized)")
+                                    : qsTr("High: cleanest edges (best for 30→60) · Mixed: High keyframe + lighter bridge frames (best for 3X/4X) · Medium/Low: when GPU is tight")
                                 VSelect {
                                     objectName: "list-vfg-quality"
-                                    options: [{id:"0",label:qsTr("低")},{id:"1",label:qsTr("中")},{id:"2",label:qsTr("高")},{id:"3",label:qsTr("高+中")},{id:"4",label:qsTr("高+低")},{id:"5",label:qsTr("中+低")}]
-                                    value: options[veyra.vfgQuality].label
+                                    options: veyra.vfgQualityChoices
+                                    value: {
+                                        const cur = String(veyra.vfgQuality)
+                                        const hit = options.find(o => o.id === cur)
+                                        return hit ? hit.label : (options[0] ? options[0].label : "")
+                                    }
                                     onPicked: id => veyra.vfgQuality = Number(id)
                                 }
                             }
                             VRow {
-                                label: qsTr("VFG 自动调控")
+                                label: qsTr("VFG auto regulation")
                                 visible: veyra.fgBackendName === "vfg"
-                                enabled: veyra.vfgQuality !== 0 && veyra.fgMultiplier === 2
+                                // Stay on while auto-regulate is still checked, so a Low rollback cannot trap the switch (#454).
+                                enabled: veyra.vfgAutoRegulate || (veyra.vfgQuality !== 0 && veyra.fgMultiplier === 2)
                                 opacity: enabled ? 1 : 0.5
-                                hint: qsTr("实时采集 2X 时，当前档来不及赶上屏幕刷新，这一对帧就改用下一档，不丢帧也不加延迟。多占约 2 GB 显存，显存不够时不生效")
+                                hint: qsTr("During live capture at 2X, when the current level cannot make the screen refresh, that frame pair uses the next faster level: no dropped frame and no added latency. Uses about 2 GB more VRAM; does nothing when VRAM is short")
                                 VSwitch {
                                     objectName: "list-vfg-auto-regulate"
                                     checked: veyra.vfgAutoRegulate
                                     onToggled: checked => veyra.vfgAutoRegulate = checked
                                 }
                             }
-                            VRow {
-                                label: qsTr("文件播放：严格补帧节奏")
-                                visible: veyra.sourceKind === "file"
-                                hint: qsTr("首张生成帧赶不上显示时间时跳过本组，减少晚帧，可能降低输出帧率。")
-                                VSwitch {
-                                    checked: veyra.fgStrict
-                                    onToggled: checked => veyra.fgStrict = checked
+
+                            Rectangle {
+                                objectName: "list-vfg-ada-lock-banner"
+                                visible: veyra.fgBackendName === "vfg" && !!veyra.vfgAdaMediumLocked
+                                Layout.fillWidth: true
+                                Layout.topMargin: 4
+                                Layout.bottomMargin: 4
+                                implicitHeight: listVfgAdaLockCol.implicitHeight + 16
+                                radius: Theme.rCtl
+                                color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, Theme.light ? 0.13 : 0.14)
+                                border.width: 1
+                                border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, Theme.light ? 0.40 : 0.42)
+                                ColumnLayout {
+                                    id: listVfgAdaLockCol
+                                    anchors.fill: parent
+                                    anchors.margins: 8
+                                    spacing: 4
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 6
+                                        VIcon { name: "alert"; size: 13; color: Theme.warn }
+                                        Text {
+                                            Layout.fillWidth: true
+                                            text: qsTr("VFG Medium VRAM fault lock recorded")
+                                            color: Theme.warn
+                                            font.family: Theme.fontUi
+                                            font.pixelSize: Theme.fsBody
+                                            font.weight: Font.DemiBold
+                                            elide: Text.ElideRight
+                                        }
+                                        VButton {
+                                            objectName: "list-vfg-ada-clear-lock"
+                                            text: qsTr("Clear Low-Lock Record")
+                                            ghost: true
+                                            onClicked: if (veyra.clearVfgAdaMediumLock) veyra.clearVfgAdaMediumLock()
+                                        }
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.WordWrap
+                                        text: qsTr("VFG Medium previously triggered a CUDA VRAM access error on this GPU and driver, so Medium is bypassed automatically (keeping High or switching to Low). Update the driver or restart the GPU device, then clear the record to retry.")
+                                        color: Theme.t2
+                                        font.family: Theme.fontUi
+                                        font.pixelSize: Theme.fsSmall
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                objectName: "list-vfg-ada-caution-banner"
+                                visible: veyra.fgBackendName === "vfg" && !!veyra.isAdaGpu && !veyra.vfgAdaMediumLocked && ((veyra.vfgQuality === 1 && !(veyra.vfgPerfOptimized && veyra.vfgPerfOptimizedAvailable)) || veyra.vfgQuality === 3 || veyra.vfgQuality === 5)
+                                Layout.fillWidth: true
+                                Layout.topMargin: 4
+                                Layout.bottomMargin: 4
+                                implicitHeight: listVfgAdaCautionCol.implicitHeight + 16
+                                radius: Theme.rCtl
+                                color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, Theme.light ? 0.10 : 0.11)
+                                border.width: 1
+                                border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, Theme.light ? 0.32 : 0.34)
+                                ColumnLayout {
+                                    id: listVfgAdaCautionCol
+                                    anchors.fill: parent
+                                    anchors.margins: 8
+                                    spacing: 3
+                                    RowLayout {
+                                        spacing: 6
+                                        VIcon { name: "info"; size: 13; color: Theme.warn }
+                                        Text {
+                                            text: qsTr("RTX 40 (Ada) VFG Medium Compatibility Notice")
+                                            color: Theme.warn
+                                            font.family: Theme.fontUi
+                                            font.pixelSize: Theme.fsBody
+                                            font.weight: Font.DemiBold
+                                        }
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.WordWrap
+                                        text: qsTr("The Medium model in NVIDIA VFG SDK 1.3.0 may trigger a CUDA 700 VRAM fault on some RTX 40 cold-boot driver states. Prefer High, High+Low, or Low; if Medium fails, restart the display adapter in Device Manager or restart Veyra and switch to High or Low.")
+                                        color: Theme.t2
+                                        font.family: Theme.fontUi
+                                        font.pixelSize: Theme.fsSmall
+                                    }
+                                }
+                            }
+                            Rectangle {
+                                objectName: "list-fg-effective-banner"
+                                visible: (veyra.fgEffectiveBadge || "").length > 0
+                                Layout.fillWidth: true
+                                Layout.topMargin: 4
+                                Layout.bottomMargin: 4
+                                implicitHeight: fgEffCol.implicitHeight + 16
+                                radius: Theme.rCtl
+                                color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, Theme.light ? 0.13 : 0.14)
+                                border.width: 1
+                                border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, Theme.light ? 0.40 : 0.42)
+                                ColumnLayout {
+                                    id: fgEffCol
+                                    anchors.fill: parent
+                                    anchors.margins: 8
+                                    spacing: 3
+                                    RowLayout {
+                                        spacing: 6
+                                        VIcon { name: "alert"; size: 13; color: Theme.warn }
+                                        Text {
+                                            text: veyra.fgEffectiveBadge || ""
+                                            color: Theme.warn
+                                            font.family: Theme.fontUi
+                                            font.pixelSize: Theme.fsBody
+                                            font.weight: Font.DemiBold
+                                        }
+                                    }
+                                    Text {
+                                        Layout.fillWidth: true
+                                        wrapMode: Text.WordWrap
+                                        text: veyra.fgEffectiveDetail || ""
+                                        color: Theme.t2
+                                        font.family: Theme.fontUi
+                                        font.pixelSize: Theme.fsSmall
+                                    }
                                 }
                             }
                             VRow {
-                                objectName: "list-fg-adaptive"
-                                label: qsTr("自适应倍率")
-                                visible: veyra.fgMultiplier > 2 && (veyra.fgBackendName === "dlss" || veyra.fgBackendName === "anr" || veyra.fgBackendName === "vfg")
-                                hint: qsTr("把所选倍率当上限，按游戏实时帧率逐对选用最接近目标帧率（输出上限或屏幕刷新率）的倍率，游戏掉帧时输出仍保持平稳；不重建补帧 · 默认关闭")
-                                VSwitch {
-                                    objectName: "list-fg-adaptive-switch"
-                                    checked: veyra.fgAdaptive
-                                    onToggled: checked => veyra.fgAdaptive = checked
+                                label: qsTr("VFG Render Resolution")
+                                visible: veyra.fgBackendName === "vfg" && (veyra.vfgQuality === 1 || veyra.vfgQuality === 3 || veyra.vfgQuality === 5)
+                                hint: qsTr("Increase internal motion estimation resolution for Medium tier (default 540p): 720p/864p greatly reduces foliage and text blur with low overhead; 1080p suits slow motion but may narrow motion capture range on very fast pans (supports RTX 30 / 40 / 50 and AMD GPUs)")
+                                VSelect {
+                                    objectName: "list-vfg-flow-resolution"
+                                    options: [
+                                        {id:"540", label:qsTr("540p (Default)")},
+                                        {id:"720", label:qsTr("720p (Balanced HD)")},
+                                        {id:"864", label:qsTr("864p (Recommended)")},
+                                        {id:"1080", label:qsTr("1080p (Ultra Sharp)")}
+                                    ]
+                                    value: {
+                                        const cur = String(veyra.vfgFlowResolution)
+                                        const hit = options.find(o => o.id === cur)
+                                        return hit ? hit.label : options[0].label
+                                    }
+                                    onPicked: id => veyra.vfgFlowResolution = Number(id)
                                 }
                             }
                             VRow {
-                                objectName: "list-pacing-repair"
-                                label: qsTr("帧节奏修复")
-                                visible: veyra.fgBackendName !== "xess"
-                                hint: qsTr("锁 30 帧但送帧不均（17/50 ms 交替）的主机游戏，补帧前把真实帧排回均匀间隔；只处理能确认是不均匀送帧的情况，最多晚一个采集刷新 · 需自动去重 · 默认关闭")
+                                label: qsTr("VFG Render Resolution")
+                                visible: veyra.fgBackendName === "vfg" && veyra.vfgQuality === 2
+                                readonly property bool nativeDmlScale: veyra.vfgPerfOptimized && veyra.vfgPerfOptimizedAvailable
+                                hint: nativeDmlScale
+                                    ? qsTr("Adjust High-tier internal optical-flow short edge (natively supported in Performance Optimized mode without binary patching): 540p is original quality; 480p/384p greatly reduces GPU load")
+                                    : qsTr("Experimental: lowers High tier internal optical-flow short edge to save GPU usage (default 540p native quality; switch back to 540p if you notice wobble or ghosting)")
+                                VSelect {
+                                    objectName: "list-vfg-high-flow-resolution"
+                                    options: parent.nativeDmlScale ? [
+                                        {id:"540", label:qsTr("540p (Default)")},
+                                        {id:"480", label:qsTr("480p (Balanced · Recommended)")},
+                                        {id:"448", label:qsTr("448p (GPU saver)")},
+                                        {id:"416", label:qsTr("416p (Light load)")},
+                                        {id:"384", label:qsTr("384p (Fastest)")}
+                                    ] : [
+                                        {id:"540", label:qsTr("540p (Default)")},
+                                        {id:"480", label:qsTr("480p (Eco · Exp.)")},
+                                        {id:"448", label:qsTr("448p (GPU Saver · Exp.)")}
+                                    ]
+                                    value: {
+                                        const cur = String(veyra.vfgHighFlowResolution)
+                                        const hit = options.find(o => o.id === cur)
+                                        return hit ? hit.label : options[0].label
+                                    }
+                                    onPicked: id => veyra.vfgHighFlowResolution = Number(id)
+                                }
+                            }
+                            VRow {
+                                objectName: "list-fg-smooth"
+                                visible: veyra.fgEnabled && veyra.fgBackendName === "vfg"
+                                label: qsTr("FG smooth")
+                                hint: qsTr("Off by default. Tied to the 60→30 (Smart Compat) dedup and switches it on automatically. Only applies to capture-card 2X frame generation: when the game's own dropped frames stretch a frame pair, it briefly fills 3X to keep motion even. Costs about 16.7 ms of extra delay, and a stretched pair gets one extra generated frame.")
                                 VSwitch {
-                                    objectName: "list-pacing-repair-switch"
-                                    checked: veyra.pacingRepair
-                                    onToggled: checked => veyra.pacingRepair = checked
+                                    objectName: "list-fg-smooth-switch"
+                                    checked: veyra.fgSmooth === true
+                                    onToggled: v => { veyra.fgSmooth = v }
+                                }
+                            }
+                            VRow {
+                                visible: veyra.fgEnabled
+                                enabled: veyra.fgBackendName !== "xess"
+                                opacity: enabled ? 1 : 0.45
+                                label: qsTr("Screen-edge repair")
+                                hint: qsTr("Off by default · Repairs content entering or leaving screen edges during fast motion (ghosting, displaced blocks), using a lightweight direct-queue edge estimator on pure VFG without touching the optical-flow engine. Not supported with XeSS FG.")
+                                VSwitch {
+                                    objectName: "list-fg-border-guard"
+                                    checked: veyra.edgeRepair
+                                    onToggled: checked => veyra.edgeRepair = checked
                                 }
                             }
                             VSubGroup {
@@ -2040,22 +2750,22 @@ VPage {
                                 instantExpansion: root.onboardingActive
                                 Layout.fillWidth: true
                                 Layout.topMargin: 6
-                                label: qsTr("光流 · 运动估算")
-                                count: veyra.opticalFlowChoice === 1 ? 5 : 4
+                                label: qsTr("Motion Tracking (Optical Flow) & Edge Guard")
+                                count: veyra.opticalFlowChoice === 1 ? 7 : 4
                                 expanded: true
                                 VRow {
-                                    label: qsTr("光流算法")
-                                    hint: qsTr("补帧与 NR 共用 · 输入后计算一次")
+                                    label: qsTr("Optical flow algorithm")
+                                    hint: qsTr("Shared by FG and NR · computed once per frame")
                                     VSelect {
                                         objectName: "list-flow-choice"
                                         options: [Support.option(veyra,"0","NVIDIA NVOF","flow0"),Support.option(veyra,"1","AMD FidelityFX","flow1")]
-                                        value: options[veyra.opticalFlowChoice]?.label ?? (veyra.opticalFlowChoice === 2 ? qsTr("GPU DIS 已移除，请重选") : qsTr("未知配置"))
+                                        value: options[veyra.opticalFlowChoice]?.label ?? (veyra.opticalFlowChoice === 2 ? qsTr("GPU DIS has been removed; choose again") : qsTr("Unknown configuration"))
                                         onPicked: id => veyra.setOpticalFlowChoice(Number(id))
                                     }
                                 }
                                 VRow {
-                                    label: qsTr("边缘神盾")
-                                    hint: qsTr("DLSS、FSR、ANR 补帧，及运动来源选“光流”的 XeSS 生效：修人物边缘果冻，背景不再被人物拖着晃")
+                                    label: qsTr("Character Edge Anti-Ghost (Edge Shield)")
+                                    hint: qsTr("Reduces character-edge tearing and wobbling on DLSS / FSR / ANR and optical-flow XeSS FG (not needed for VFG)")
                                     VSwitch {
                                         objectName: "list-edge-aegis"
                                         checked: veyra.edgeAegis
@@ -2063,8 +2773,8 @@ VPage {
                                     }
                                 }
                                 VRow {
-                                    label: qsTr("AMD 性能档")
-                                    hint: qsTr("光流宽高减半，更省但更糙")
+                                    label: qsTr("AMD Optical Flow Performance Mode")
+                                    hint: qsTr("Lowers motion estimation resolution (~50% faster optical flow), markedly cutting 4K frame drops with NR or tight GPU budgets")
                                     visible: veyra.opticalFlowChoice === 1
                                     VSwitch {
                                         objectName: "list-amd-half"
@@ -2073,10 +2783,30 @@ VPage {
                                     }
                                 }
                                 VRow {
-                                    label: qsTr("运动估算质量")
+                                    label: qsTr("Periodic Texture Flow Stabilization")
+                                    hint: qsTr("Multi-scale pyramid affine plane + 48px smoothing filter and 1/4-resolution XeSS motion field, with no shader compilation wait; recommended for third-person character head/shoulders and repeating textures like fences or glass facades")
+                                    visible: veyra.opticalFlowChoice === 1
+                                    VSwitch {
+                                        objectName: "list-amd-flow-pyramid"
+                                        checked: veyra.amdFlowPyramid
+                                        onToggled: checked => veyra.amdFlowPyramid = checked
+                                    }
+                                }
+                                VRow {
+                                    label: qsTr("AMD foreground stabilization")
+                                    hint: qsTr("Builds on smooth flow stabilization with foreground contour segmentation and depth separation (object-8) to further reduce background ghosting; first-time use compiles the foreground shader and automatically falls back to smooth flow stabilization while compiling")
+                                    visible: veyra.opticalFlowChoice === 1
+                                    VSwitch {
+                                        objectName: "list-amd-flow-object"
+                                        checked: veyra.amdFlowObject
+                                        onToggled: checked => veyra.amdFlowObject = checked
+                                    }
+                                }
+                                VRow {
+                                    label: qsTr("Motion estimation quality")
                                     VSeg {
                                         objectName: "list-flow-quality"
-                                        options: [{ id: "0", label: qsTr("性能") }, { id: "1", label: qsTr("平衡") }, { id: "2", label: qsTr("质量") }]
+                                        options: [{ id: "0", label: qsTr("Performance") }, { id: "1", label: qsTr("Balance") }, { id: "2", label: qsTr("Quality") }]
                                         current: String(veyra.flowQuality)
                                         onPicked: id => veyra.flowQuality = Number(id)
                                     }
@@ -2086,8 +2816,10 @@ VPage {
                             NvidiaLowLatencyEditor { namePrefix: "list" }
                             VRow {
                                 visible: !veyra.nvidiaLowLatencyAvailable
-                                label: qsTr("低延迟队列")
-                                hint: qsTr("减少处理排队")
+                                label: qsTr("Low-latency queue")
+                                // XeSS owns Present for its generated frames, so the
+                                // presenter turns the queue off (VideoPresenter.cpp).
+                                hint: veyra.presentationOwned ? qsTr("XeSS schedules presentation itself, so this has no effect for now; your choice is kept") : qsTr("Reduce processing queue depth")
                                 VSwitch {
                                     objectName: "list-low-queue"
                                     checked: veyra.fgLowQueue
@@ -2095,9 +2827,16 @@ VPage {
                                 }
                             }
                         }
+
+                        HudProtectControl {
+                            objectName: "list-hud-protect"
+                            namePrefix: "list"
+                            expanded: veyra.hudAllEffects || veyra.hudLock || veyra.hudProtect > 0
+                                      || veyra.subtitleHold === true || veyra.fgAntiFlicker === true
+                        }
                     }
 
-                    // --- 色彩 -------------------------------------------------
+                    // --- Color --------------------------------------------------
                     // The same real-instance editor is used by the node inspector.
                     ColourPanel {
                         id: colourPanel
@@ -2106,14 +2845,7 @@ VPage {
                         api: veyra
                     }
 
-                    // --- 声音 -------------------------------------------------
-                    ProAudioPanel {
-                        id: audioCol
-                        Layout.fillWidth: true
-                        visible: root.tab === "audio"
-                    }
-
-                    // --- 显示 -------------------------------------------------
+                    // --- show -------------------------------------------------
                     ProDisplayPanel {
                         id: displayCol
                         Layout.fillWidth: true
@@ -2124,8 +2856,16 @@ VPage {
                 }
             }
 
+            // Crisp top divider separating scrollable inspector body from pinned status footer.
+            Rectangle {
+                Layout.fillWidth: true
+                implicitHeight: 1
+                color: Theme.stroke
+            }
+
             // .insp-foot
             RowLayout {
+                id: inspFooter
                 objectName: "pro-inspector-footer"
                 Layout.fillWidth: true
                 Layout.margins: insp.height < 240 ? 6 : 10
@@ -2151,8 +2891,75 @@ VPage {
                     objectName: "pro-reset-current-page"
                     Layout.alignment: Qt.AlignTop
                     ghost: true
-                    text: qsTr("重置本页")
-                    onClicked: veyra.resetCurrentPage()
+                    text: qsTr("Reset all")
+                    tip: qsTr("Reset picture, frame generation and colour settings")
+                    onClicked: destroyConfirm.ask(qsTr("Reset all picture settings?"),
+                        qsTr("This turns off and clears every NR layer, beauty layer, super resolution, frame generation, HDR, colour, anti-aliasing, mask and stabiliser setting. It cannot be undone. Audio and display settings are not affected."),
+                        qsTr("Reset all"), () => veyra.resetCurrentPage())
+                }
+            }
+        }
+
+        // Pinned non-layout overlay callout for sustained FG overload: never resizes
+        // videoViewport, never cuts a videoCover hole over the native HWND, and never
+        // shifts inspector scroll position.
+        Rectangle {
+            id: fgDowngradeCallout
+            objectName: "fg-downgrade-callout"
+            z: 20
+            property string dismissedLabel: ""
+            readonly property string label: veyra.fgDowngradeLabel || ""
+            readonly property string resetKey: String(veyra.running === true) + "|" + String(veyra.sourceTitle || "")
+                + "|" + String(veyra.fgEnabled === true) + "|" + String(veyra.fgBackendName || "")
+                + "|" + String(veyra.fgMultiplier || 0) + "|" + String(veyra.vfgQuality || 0)
+                + "|" + String(veyra.vfgFlowResolution || 0) + "|" + String(veyra.vfgHighFlowResolution || 0)
+                + "|" + String(veyra.fgSmooth === true)
+                + "|" + String(veyra.srEnabled === true) + "|" + String(veyra.nrAnyEnabled === true)
+                + "|" + String((veyra.chain || []).length)
+            onResetKeyChanged: dismissedLabel = ""
+            onLabelChanged: if (label.length === 0) dismissedLabel = ""
+            visible: label.length > 0 && label !== dismissedLabel && insp.height >= 160
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.bottom: parent.bottom
+            anchors.leftMargin: 10
+            anchors.rightMargin: 10
+            anchors.bottomMargin: inspFooter.height + (insp.height < 240 ? 12 : 20) + 8
+            height: fgCalloutRow.implicitHeight + 16
+            radius: Theme.rCtl
+            color: Theme.light ? Qt.rgba(0.99, 0.96, 0.90, 0.97) : Qt.rgba(0.16, 0.12, 0.08, 0.96)
+            border.width: 1
+            border.color: Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, Theme.light ? 0.50 : 0.55)
+            MouseArea { anchors.fill: parent; acceptedButtons: Qt.AllButtons; onWheel: wheel => wheel.accepted = true }
+            RowLayout {
+                id: fgCalloutRow
+                anchors.fill: parent
+                anchors.leftMargin: 10
+                anchors.rightMargin: 6
+                anchors.topMargin: 8
+                anchors.bottomMargin: 8
+                spacing: 8
+                VIcon { name: "alert"; size: 15; color: Theme.warn; Layout.alignment: Qt.AlignVCenter }
+                VButton {
+                    objectName: "fg-one-click-downgrade"
+                    Layout.fillWidth: true
+                    Layout.minimumWidth: 0
+                    primary: true
+                    text: fgDowngradeCallout.label
+                    tip: fgDowngradeCallout.label
+                    onClicked: {
+                        if (veyra.applyFgDowngrade) veyra.applyFgDowngrade()
+                    }
+                }
+                VButton {
+                    objectName: "fg-downgrade-dismiss"
+                    icon: true
+                    ghost: true
+                    iconName: "x"
+                    implicitWidth: 26
+                    implicitHeight: 26
+                    tip: qsTr("Collapse")
+                    onClicked: fgDowngradeCallout.dismissedLabel = fgDowngradeCallout.label
                 }
             }
         }
@@ -2162,48 +2969,42 @@ VPage {
     function openTestMenu(name) {
         if (name === "source") sourceMenu.openAt(sourceBtn, "down")
         else if (name === "preset") presetMenu.openAt(presetBtn, "down")
+        else if (name === "subtitle") proCcMenu.openAt(proCcButton, "up")
     }
     readonly property real testMenuScale: sourceMenu.motionScale
 
-    // The pill's 字幕 / 音轨 menus, for the video bar's buttons.
+    // The pill's subtitles/audio menus, for the video bar's buttons.
     VMenu {
         id: proCcMenu
-        title: qsTr("字幕")
-        items: [{ label: qsTr("关闭", "off"), checked: veyra.subtitlePrimary < 0, track: -1 }]
+        objectName: "pro-subtitle-menu"
+        title: qsTr("Subtitles")
+        items: (veyra.isCapture ? [] : [{ label: qsTr("Off", "off"), checked: veyra.subtitlePrimary < 0, track: -1 }]
             .concat(veyra.subtitleTracks.map(t => ({ label: t.label, note: t.note, track: t.index,
                                                      disabled: !t.usable, checked: t.index === veyra.subtitlePrimary })))
-            .concat([{ label: qsTr("加载外部字幕…"), icon: "import", act: "load" },
-                     { sep: true },
-                     { label: qsTr("字幕设置…"), note: qsTr("字体、字号、描边、位置、延时"), icon: "type", act: "dlg" },
-                     { label: qsTr("实时翻译设置…"), icon: "type", act: "translation" }])
+            .concat([{ label: qsTr("Load external subtitles…"), icon: "import", act: "load" },
+                     { sep: true }]))
+            .concat([{ label: qsTr("Radio/podcast subtitles"), note: veyra.gameSubStatus || veyra.gameSubDatabaseName,
+                         checked: veyra.gameSubEnabled, act: "gamesub" },
+                     { label: qsTr("Subtitle settings…"), note: qsTr("Font, size, outline, position, delay"), icon: "type", act: "dlg" },
+                     { label: qsTr("Live translation settings…"), icon: "type", act: "translation" }])
         onPicked: (i, o) => {
             if (o.act === "load") veyra.loadSubtitleDialog()
+            else if (o.act === "gamesub") veyra.gameSubEnabled = !veyra.gameSubEnabled
             else if (o.act === "dlg") root.requestDialog("subtitle")
             else if (o.act === "translation") root.requestDialog("translation")
             else if (o.track !== undefined) veyra.subtitlePrimary = o.track
         }
     }
-    PlayerAudioMenu {
-        id: proAudioMenu
-        objectName: "pro-audio-menu"
-        backend: veyra
-        onSettingsRequested: root.requestDialog("audio")
-    }
     // pages-pro.js data-srcbtn: the open source first (checked), then the ways in.
     VMenu {
         id: sourceMenu
-        title: qsTr("片源")
+        title: qsTr("Source")
         items: (veyra.sourceName.length > 0
-                ? [{ label: (veyra.isCapture ? qsTr("采集卡 · ") : "") + veyra.sourceName, note: veyra.sourceSummary,
+                ? [{ label: (veyra.isCapture ? qsTr("Capture card · ") : "") + veyra.sourceName, note: veyra.sourceSummary,
                      checked: true, icon: "video", act: "" }] : [])
-            .concat([{ label: qsTr("打开文件…"), icon: "folder", act: "file" },
-                { label: qsTr("播放地址…"), icon: "cast", act: "network" },
-                     { label: qsTr("PS5 串流…"), icon: "gamepad", act: "ps5" },
-                     { label: qsTr("PC 串流…"), icon: "cast", act: "moonlight" },
-                     { label: qsTr("Xbox 串流…"), icon: "gamepad", act: "xbox" },
-                     { label: qsTr("屏幕捕获…"), icon: "monitor", act: "screen" },
+            .concat([{ label: qsTr("Screen capture…"), icon: "monitor", act: "screen" },
                      { sep: true },
-                     { label: qsTr("采集卡设置…"), icon: "settings", act: "capture" }])
+                     { label: qsTr("Capture card settings…"), icon: "settings", act: "capture" }])
         onPicked: (i, o) => {
             if (o.act === "file") veyra.openFileDialog()
             else if (o.act === "network") veyra.openNetworkDialog()
@@ -2214,56 +3015,65 @@ VPage {
             else if (o.act === "capture") veyra.openCaptureDialog()
         }
     }
-    // The design puts 另存为 / 管理 in the professional page's preset menu.
+    // The design puts Save as / Manage in the professional page's preset menu.
     // presets.js VY.presetMenu(app, anchor, 'list').
     VMenu {
         id: presetMenu
-        title: veyra.nodeMode === 1 ? qsTr("节点预设") : qsTr("列表预设")
-        items: veyra.presets.filter(p => p.nodeMode === (veyra.nodeMode === 1))
-            .map(p => ({ label: p.name, note: p.note, checked: p.name === veyra.currentPresetName,
-                         tag: p.builtin ? qsTr("内置") : "", preset: p.index }))
+        title: veyra.nodeMode === 1 ? qsTr("Node presets") : qsTr("Presets & Scenarios")
+        readonly property var scenarios: veyra.nodeMode === 0
+            ? (veyra.scenarioPresets || []).map(s => ({ label: s.label, note: s.note, tag: qsTr("Scenario"), scenario: s.id }))
+            : []
+        items: (scenarios.length > 0 ? [{ head: qsTr("Recommended Scenarios (Auto-Tuned for Your GPU)") }].concat(scenarios).concat([{ head: qsTr("Saved & Built-in Presets") }]) : [])
+            .concat(veyra.presets.filter(p => p.nodeMode === (veyra.nodeMode === 1))
+                .map(p => ({ label: p.name, note: p.note, checked: p.name === veyra.currentPresetName,
+                             tag: p.builtin ? qsTr("Built-in") : "", preset: p.index })))
             .concat([{ sep: true },
-                     { label: qsTr("把当前设置另存为预设…"), icon: "plus", act: "save" },
-                     { label: qsTr("管理预设…"), note: qsTr("重命名 · 复制 · 删除"), icon: "settings", act: "manage" }])
+                     { label: qsTr("Save the current settings as a preset…"), icon: "plus", act: "save" },
+                     { label: qsTr("Manage presets…"), note: qsTr("Rename · copy · delete"), icon: "settings", act: "manage" }])
         onPicked: (i, o) => {
             if (o.act) root.requestDialog(o.act)
+            else if (o.scenario) veyra.applyScenarioPreset(o.scenario)
             else veyra.applyPresetIndex(o.preset)
         }
     }
 
-    // pages-pro.js layer "更多": copy as a new layer, back to defaults, remove.
+    // pages-pro.js layer "more": copy as a new layer, back to defaults, remove.
     VMenu {
         id: nrLayerMenu
         objectName: "nr-layer-menu"
         property Item layer: null
-        title: layer ? qsTr("NR 层 ") + layer.layerNumber : ""
+        title: layer ? layer.title : ""
         items: layer ? [
-            { label: qsTr("复制为新层"), icon: "dup", act: "dup", disabled: veyra.nrLayers.length >= 4 },
-            { label: qsTr("恢复默认"), icon: "reset", act: "reset" },
-            { label: qsTr("删除这一层"), icon: "trash", act: "del", disabled: veyra.nrLayers.length <= 1 }
+            { label: qsTr("Copy as a new layer"), icon: "dup", act: "dup", disabled: veyra.nrLayers.length >= 4 },
+            { label: qsTr("Reset to default"), icon: "reset", act: "reset" },
+            { label: qsTr("Delete this layer"), icon: "trash", act: "del", disabled: veyra.nrLayers.length <= 1 || layer.layerData.stackRequired }
         ] : []
         onPicked: (i, o) => {
             const card = layer
             if (!card) return
             const nodeIndex = card.layerData.index
             if (o.act === "dup") { root.markPop(card.layerNumber + 1); root.selectedEffect = veyra.duplicateNrLayer(nodeIndex) }
-            else if (o.act === "reset") veyra.resetNrLayer(nodeIndex)
-            else if (o.act === "del") card.bye(() => veyra.removeEffect(nodeIndex))
+            else if (o.act === "reset") destroyConfirm.askReset(card.title, () => veyra.resetNrLayer(nodeIndex))
+            else if (o.act === "del") {
+                if (card.layerData.stackRequired) veyra.removeEffect(nodeIndex)
+                else root.confirmRemoveLayer(card,
+                                             () => card.bye(() => veyra.removeEffect(nodeIndex)))
+            }
         }
     }
 
-    // A beauty layer's "更多": copy, move within the group, back to defaults, remove.
+    // A beauty layer's "more": copy, move within the group, back to defaults, remove.
     VMenu {
         id: beautyLayerMenu
         objectName: "beauty-layer-menu"
         property Item layer: null
-        title: layer ? qsTr("美颜层 ") + layer.layerNumber : ""
+        title: layer ? qsTr("Beauty layer ") + layer.layerNumber : ""
         items: layer ? [
-            { label: qsTr("复制为新层"), icon: "dup", act: "dup", disabled: veyra.beautyLayers.length >= 6 },
-            { label: qsTr("上移"), icon: "left", act: "up", disabled: layer.layerNumber <= 1 },
-            { label: qsTr("下移"), icon: "right", act: "down", disabled: layer.layerNumber >= veyra.beautyLayers.length },
-            { label: qsTr("恢复默认"), icon: "reset", act: "reset" },
-            { label: qsTr("删除这一层"), icon: "trash", act: "del" }
+            { label: qsTr("Copy as a new layer"), icon: "dup", act: "dup", disabled: veyra.beautyLayers.length >= 6 },
+            { label: qsTr("Move up"), icon: "left", act: "up", disabled: layer.layerNumber <= 1 },
+            { label: qsTr("Move down"), icon: "right", act: "down", disabled: layer.layerNumber >= veyra.beautyLayers.length },
+            { label: qsTr("Reset to default"), icon: "reset", act: "reset" },
+            { label: qsTr("Delete this layer"), icon: "trash", act: "del" }
         ] : []
         onPicked: (i, o) => {
             const card = layer
@@ -2272,10 +3082,10 @@ VPage {
             if (o.act === "dup") { root.markBeautyPop(card.layerNumber + 1); root.selectedEffect = veyra.duplicateBeautyLayer(nodeIndex) }
             else if (o.act === "up") veyra.moveBeautyLayer(nodeIndex, -1)
             else if (o.act === "down") veyra.moveBeautyLayer(nodeIndex, 1)
-            else if (o.act === "reset") veyra.resetBeautyLayer(nodeIndex)
+            else if (o.act === "reset") destroyConfirm.askReset(card.title, () => veyra.resetBeautyLayer(nodeIndex))
             // Let the model remove the card only after acceptance; a fade also
             // hides a retained layer when the engine refuses deletion.
-            else if (o.act === "del") veyra.removeEffect(nodeIndex)
+            else if (o.act === "del") root.confirmRemoveLayer(card, () => veyra.removeEffect(nodeIndex))
         }
     }
 
@@ -2305,7 +3115,7 @@ VPage {
             spacing: 6
             Rectangle {
                 implicitWidth: 28; implicitHeight: 28; radius: 8
-                color: Qt.rgba(1, 1, 1, 0.06)
+                color: Theme.tint(0.06)
                 VIcon { anchors.centerIn: parent; name: mc.glyph; size: 14 }
             }
             Text {
@@ -2340,14 +3150,24 @@ VPage {
         }
     }
 
+    // Deleting or resetting a layer, or the whole page, cannot be undone.
+    VConfirm {
+        id: destroyConfirm
+        objectName: "pro-destroy-confirm"
+        glyph: "trash"
+    }
+    function confirmRemoveLayer(card, action) {
+        destroyConfirm.askRemove(card.title, qsTr("All of this layer's settings are deleted with it. This cannot be undone."), action)
+    }
+
     VConfirm {
         id: switchDialog
         property int targetMode: 1
         objectName: "node-switch-dialog"
         cardWidth: targetMode === 1 ? 560 : 480
         glyph: targetMode === 1 ? "nodes" : "list"
-        title: targetMode === 1 ? qsTr("切换到节点模式？") : qsTr("切换回列表模式？")
-        acceptText: targetMode === 1 ? qsTr("切换到节点模式") : qsTr("切换到列表模式")
+        title: targetMode === 1 ? qsTr("Switch to node mode?") : qsTr("Switch back to list mode?")
+        acceptText: targetMode === 1 ? qsTr("Switch to node mode") : qsTr("Switch to list mode")
         acceptIcon: targetMode === 1 ? "nodes" : "list"
         RowLayout {
             objectName: "node-switch-cards"
@@ -2356,28 +3176,28 @@ VPage {
             spacing: 8
             ModeCard {
                 glyph: "list"
-                heading: qsTr("列表模式")
-                detail: qsTr("固定顺序：超分 → NR → 保护 → HDR → 补帧")
-                tag: qsTr("当前 · 设置会原样保留")
+                heading: qsTr("List mode")
+                detail: qsTr("Fixed order: super resolution → NR → protection → HDR → frame generation")
+                tag: qsTr("Current · settings are kept as they are")
             }
             VIcon { name: "right"; color: Theme.t3 }
             ModeCard {
                 glyph: "nodes"
-                heading: qsTr("节点模式")
-                detail: qsTr("自由排列节点，按连线顺序运行")
-                tag: qsTr("首次进入为空白画布，之后保留上次的节点链")
+                heading: qsTr("Node mode")
+                detail: qsTr("Arrange nodes freely; they run in link order")
+                tag: qsTr("Starts as an empty canvas the first time; after that the last node chain is kept")
                 active: true
             }
         }
         ColumnLayout {
             Layout.fillWidth: true
             spacing: 6
-            Bullet { visible: switchDialog.targetMode === 1; text: qsTr("两种模式的设置、预设完全分开保存，切回列表时恢复列表原来的设置。") }
-            Bullet { visible: switchDialog.targetMode === 1; text: qsTr("切换会重建处理链，画面可能停顿几百毫秒。") }
-            Bullet { visible: switchDialog.targetMode === 1; text: qsTr("节点模式按连线顺序真实执行；离线导出仅支持列表模式。") }
-            Bullet { visible: switchDialog.targetMode === 0; text: qsTr("回到列表模式，恢复列表之前的设置和预设。") }
-            Bullet { visible: switchDialog.targetMode === 0; text: qsTr("节点链会保留，下次切回节点模式时继续使用。") }
-            Bullet { visible: switchDialog.targetMode === 0; text: qsTr("切换会重建处理链，画面可能停顿几百毫秒。") }
+            Bullet { visible: switchDialog.targetMode === 1; text: qsTr("The two modes keep their settings and presets completely separate; switching back to list restores the list's own settings.") }
+            Bullet { visible: switchDialog.targetMode === 1; text: qsTr("Switching rebuilds the processing chain; the picture may pause for a few hundred milliseconds.") }
+            Bullet { visible: switchDialog.targetMode === 1; text: qsTr("Node mode really runs in link order; offline export supports list mode only.") }
+            Bullet { visible: switchDialog.targetMode === 0; text: qsTr("Back to list mode, restoring the list's previous settings and presets.") }
+            Bullet { visible: switchDialog.targetMode === 0; text: qsTr("The node chain is kept and used again the next time you switch to node mode.") }
+            Bullet { visible: switchDialog.targetMode === 0; text: qsTr("Switching rebuilds the processing chain; the picture may pause for a few hundred milliseconds.") }
         }
         onAccepted: {
             veyra.nodeMode = targetMode

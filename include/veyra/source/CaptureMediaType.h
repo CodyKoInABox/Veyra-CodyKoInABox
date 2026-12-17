@@ -1,6 +1,7 @@
 #pragma once
 #include "veyra/pipeline/ColorMetadata.h"
 #include "veyra/source/CapturePixelFormat.h"
+#include "veyra/source/PlaneCopy.h"
 #include <windows.h>
 #include <dshow.h>
 #include <dvdmedia.h>
@@ -155,7 +156,11 @@ inline bool captureMediaLayout(const AM_MEDIA_TYPE& type,CaptureMediaLayout& out
             if(ext.VideoTransferMatrix==DXVA2_VideoTransferMatrix_Unknown)out.color.matrix=pipeline::YuvMatrix::BT2020NCL;
             if(ext.VideoPrimaries==DXVA2_VideoPrimaries_Unknown)out.color.primaries=pipeline::ColorPrimaries::BT2020;
         }
-        if(out.planes>1||out.packing==CapturePacking::Y210){
+        // 8-bit 4:2:2 (YUY2/UYVY/YVYU) carries the same DXVA siting bits as
+        // the 10-bit packed formats. Dropping them forced every tagged card
+        // onto left/co-sited reconstruction.
+        if(out.planes>1||out.packing==CapturePacking::Y210||out.packing==CapturePacking::Yuy2||
+           out.packing==CapturePacking::Uyvy||out.packing==CapturePacking::Yvyu){
             const unsigned chroma=ext.VideoChromaSubsampling&~DXVA2_VideoChromaSubsampling_ProgressiveChroma;
             if(chroma==DXVA2_VideoChromaSubsampling_MPEG2)out.color.chromaLocation=pipeline::ChromaLocation::Left;
             else if(chroma==DXVA2_VideoChromaSubsampling_MPEG1)out.color.chromaLocation=pipeline::ChromaLocation::Center;
@@ -184,18 +189,29 @@ inline bool copyCaptureSample(const CaptureMediaLayout& layout,const uint8_t* sr
     if(layout.planes>1&&(!dst.data[1]||dst.linesize[1]<int(layout.chromaRowBytes)))return false;
     if(layout.planes>2&&(!dst.data[2]||dst.linesize[2]<int(layout.chromaRowBytes)))return false;
     const bool flip=layout.bottomUp!=flipVertical;
-    // Fast path: no row reorder and no per-pixel conversion, so the whole
-    // plane is one contiguous copy (single-plane layouts only).
+    // No row reorder and no per-pixel conversion: each plane is one memcpy
+    // when its pitch matches (NV12/P010 included; the old fast path stopped
+    // at a single plane). Mismatched pitches stay row copies inside copyPlaneRows.
     const bool rowConvert=(layout.format==AV_PIX_FMT_BGR0&&(layout.packing==CapturePacking::Bgr24||layout.packing==CapturePacking::Rgb555||layout.packing==CapturePacking::Rgb565))||
         (layout.format==AV_PIX_FMT_YUYV422&&(layout.packing==CapturePacking::Uyvy||layout.packing==CapturePacking::Yvyu));
-    if(!flip&&!rowConvert&&layout.planes==1&&size_t(dst.linesize[0])==size_t(layout.stride)){
+    const bool straight=!flip&&!rowConvert;
+    // Matching pitches are one memcpy (2.2.4). Other straight layouts stay on
+    // copyPlaneRows, which is one memcpy per plane when the row is unpadded.
+    if(straight&&layout.planes==1&&size_t(dst.linesize[0])==size_t(layout.stride)){
         std::memcpy(dst.data[0],src,size_t(layout.stride)*layout.height);
         return true;
     }
+    if(straight&&layout.planes==2&&layout.packing!=CapturePacking::Nv21&&
+       size_t(dst.linesize[0])==size_t(layout.stride)&&size_t(dst.linesize[1])==size_t(layout.chromaStride)){
+        std::memcpy(dst.data[0],src,size_t(layout.stride)*layout.height);
+        std::memcpy(dst.data[1],src+layout.chromaOffset,size_t(layout.chromaStride)*layout.chromaRows());
+        return true;
+    }
+    if(straight)copyPlaneRows(dst.data[0],dst.linesize[0],src,layout.stride,layout.rowBytes,layout.height);
     // When rows are flipped, read the source ascending and write the
     // destination descending: the read stream keeps the hardware prefetcher
     // (walking the source backwards cost ~2x on the 4K RGB24 case).
-    for(unsigned sourceRow=0;sourceRow<layout.height;++sourceRow){
+    if(!straight)for(unsigned sourceRow=0;sourceRow<layout.height;++sourceRow){
         const unsigned dstRow=flip?layout.height-1-sourceRow:sourceRow;
         const auto* s=src+size_t(sourceRow)*layout.stride;auto* d=dst.data[0]+ptrdiff_t(dstRow)*dst.linesize[0];
         if(layout.format==AV_PIX_FMT_BGR0&&layout.packing==CapturePacking::Bgr24){for(unsigned x=0;x<layout.width;++x){d[x*4]=s[x*3];d[x*4+1]=s[x*3+1];d[x*4+2]=s[x*3+2];d[x*4+3]=255;}}
@@ -207,6 +223,12 @@ inline bool copyCaptureSample(const CaptureMediaLayout& layout,const uint8_t* sr
         }else std::memcpy(d,s,layout.rowBytes);
     }
     const unsigned chromaRows=layout.chromaRows();
+    // NV21 swaps chroma bytes, so it cannot use the contiguous plane copy.
+    if(straight&&layout.packing!=CapturePacking::Nv21){
+        for(unsigned p=1;p<layout.planes;++p)
+            copyPlaneRows(dst.data[p],dst.linesize[p],src+(p==1?layout.chromaOffset:layout.secondChromaOffset),layout.chromaStride,layout.chromaRowBytes,chromaRows);
+        return true;
+    }
     for(unsigned p=1;p<layout.planes;++p)for(unsigned y=0;y<chromaRows;++y){
         const auto* s=src+(p==1?layout.chromaOffset:layout.secondChromaOffset)+size_t(flip?chromaRows-1-y:y)*layout.chromaStride;auto* d=dst.data[p]+ptrdiff_t(y)*dst.linesize[p];
         if(layout.packing==CapturePacking::Nv21){for(unsigned x=0;x<layout.chromaRowBytes;x+=2){d[x]=s[x+1];d[x+1]=s[x];}}

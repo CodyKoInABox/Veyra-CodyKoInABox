@@ -17,9 +17,9 @@ constexpr int captureFormatRank(CapturePacking packing) {
     case CapturePacking::Yv12: return 4;
     case CapturePacking::P016: return 5;
     case CapturePacking::Yuy2: return 10;
-    case CapturePacking::Bgr24: return 20;  // RGB24 DIB
-    case CapturePacking::Bgr32: return 21;  // RGB32 DIB
-    case CapturePacking::Bgra32: return 22; // ARGB32 DIB
+    case CapturePacking::Bgr32: return 20;  // RGB32 DIB (preferred over RGB24)
+    case CapturePacking::Bgra32: return 21; // ARGB32 DIB
+    case CapturePacking::Bgr24: return 22;  // RGB24 DIB
     case CapturePacking::P210: return 23;
     case CapturePacking::Y210: return 24;
     case CapturePacking::Uyvy: return 30;
@@ -46,12 +46,12 @@ constexpr CaptureFormatTier captureFormatTier(CapturePacking packing) {
 
 constexpr std::wstring_view captureFormatTierLabel(CaptureFormatTier tier) {
     switch (tier) {
-    case CaptureFormatTier::Low: return L"低延迟";
-    case CaptureFormatTier::Medium: return L"中延迟";
-    case CaptureFormatTier::High: return L"高延迟·需 CPU 拆包";
+    case CaptureFormatTier::Low: return L"low latency";
+    case CaptureFormatTier::Medium: return L"medium latency";
+    case CaptureFormatTier::High: return L"high latency · needs CPU unpacking";
     case CaptureFormatTier::Decoded: break;
     }
-    return L"需系统解码·较高延迟";
+    return L"needs system decoding · higher latency";
 }
 
 // One-time hint when the user selects a high-cost or decoder-backed format.

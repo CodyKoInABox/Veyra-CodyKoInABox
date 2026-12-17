@@ -21,6 +21,7 @@
 #include <format>
 #include <sstream>
 #include <mutex>
+#include <thread>
 #include <utility>
 extern "C" {
 #include <libavutil/frame.h>
@@ -35,11 +36,38 @@ namespace {
 int64_t host100ns(){return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()/100;}
 int64_t qpc100ns(){LARGE_INTEGER q{},f{};QueryPerformanceCounter(&q);QueryPerformanceFrequency(&f);return int64_t(static_cast<long double>(q.QuadPart)*10000000/f.QuadPart);}
 void check(HRESULT hr,const char* op){if(FAILED(hr)){log::error("screen",std::format("{} hr=0x{:08X}",op,uint32_t(hr)));winrt::check_hresult(hr);}}
+// WGC IGraphicsCaptureItemInterop::CreateForWindow (and CreateForMonitor on
+// some shells) requires an STA thread; calling it from EngineController's MTA
+// thread returns E_ACCESSDENIED (0x80070005). GraphicsCaptureItem is agile, so
+// create it on a short-lived STA thread and pass an agile_ref back to MTA.
+void createCaptureItemOnSta(HWND window,HMONITOR monitor,winrt::agile_ref<GraphicsCaptureItem>& outAgile,HRESULT& outHr){
+    outAgile={};
+    outHr=E_FAIL;
+    std::thread sta([&]{
+        try{
+            winrt::init_apartment(winrt::apartment_type::single_threaded);
+            struct StaApartmentGuard {~StaApartmentGuard()noexcept{winrt::uninit_apartment();}} guard;
+            {
+                auto interop=winrt::get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
+                GraphicsCaptureItem item{nullptr};
+                if(window)outHr=interop->CreateForWindow(window,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item));
+                else outHr=interop->CreateForMonitor(monitor,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(item));
+                if(SUCCEEDED(outHr)&&item)outAgile=winrt::make_agile(item);
+                else if(SUCCEEDED(outHr))outHr=E_FAIL;
+            }
+        }catch(const winrt::hresult_error& e){
+            outHr=e.code();
+        }catch(...){
+            outHr=E_FAIL;
+        }
+    });
+    sta.join();
+}
 struct NativeHandle {HANDLE value=nullptr;~NativeHandle(){if(value)CloseHandle(value);}};
 // A window on a hidden virtual desktop is still composed and captured, but many
 // programs stop drawing while their desktop is not shown (Chromium browsers treat it
 // as occluded), so a long pause is explained instead of looking like a hang.
-constexpr wchar_t otherDesktopNotice[]=L"窗口在其他虚拟桌面上，暂时没有新画面：部分程序（如 Chrome、Edge）在所在桌面不显示时会暂停绘制";
+constexpr wchar_t otherDesktopNotice[]=L"The window is on another virtual desktop and has no new picture yet: some programs (such as Chrome and Edge) stop drawing while their desktop is not shown";
 constexpr int64_t otherDesktopQuiet100ns=20000000;
 // The list is shared with the GUI thread, which excludes windows shown during a
 // capture. This thread never calls a window function while holding the lock, so it
@@ -216,6 +244,8 @@ struct ScreenCaptureSource::Impl {
     ComPtr<IDXGIOutputDuplication> duplication;
     winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice wrapped{nullptr};
     GraphicsCaptureItem item{nullptr};Direct3D11CaptureFramePool pool{nullptr};GraphicsCaptureSession session{nullptr};
+    winrt::event_token arrivedToken{};
+    HANDLE frameEvent=nullptr;
     winrt::Windows::Graphics::SizeInt32 poolSize{};
     // A window being resized reports a new content size on almost every frame.
     // Each new size used to recreate the pool and rebuild the whole effect graph
@@ -243,8 +273,10 @@ struct ScreenCaptureSource::Impl {
         // obtain a real new-size frame. Never repaint the target or fabricate
         // pixels/timestamps; moving sources keep their existing session.
         resizeNeedsFrame=false;
+        if(pool&&arrivedToken.value){pool.FrameArrived(arrivedToken);arrivedToken={};}
         session.Close();pool.Close();
         pool=Direct3D11CaptureFramePool::CreateFreeThreaded(wrapped,DirectXPixelFormat(format),2,poolSize);
+        if(frameEvent)arrivedToken=pool.FrameArrived([ev=frameEvent](auto&&,auto&&){SetEvent(ev);});
         session=pool.CreateCaptureSession(item);
         session.IsCursorCaptureEnabled(options.cursor);
         if(borderDisabled)session.IsBorderRequired(false);
@@ -370,10 +402,10 @@ struct ScreenCaptureSource::Impl {
         ComPtr<IDXGIDevice> dxgi;check(device.As(&dxgi),"DXGI device");ComPtr<IDXGIAdapter> adapter;check(dxgi->GetAdapter(&adapter),"adapter");
         for(UINT i=0;;++i){ComPtr<IDXGIOutput> output;const auto hr=adapter->EnumOutputs(i,&output);if(hr==DXGI_ERROR_NOT_FOUND)break;check(hr,"EnumOutputs");
             DXGI_OUTPUT_DESC d{};check(output->GetDesc(&d),"output description");if(uint64_t(d.Monitor)!=options.target)continue;
-            if(d.Rotation!=DXGI_MODE_ROTATION_IDENTITY)throw winrt::hresult_error(E_NOTIMPL,L"旋转显示器请使用 Windows 采集方式");
+            if(d.Rotation!=DXGI_MODE_ROTATION_IDENTITY)throw winrt::hresult_error(E_NOTIMPL,L"For a rotated display use the Windows capture method");
             ComPtr<IDXGIOutput5> five;check(output.As(&five),"IDXGIOutput5");
             const DXGI_FORMAT formats[]={format};check(five->DuplicateOutput1(device.Get(),0,1,formats,&duplication),"DuplicateOutput1");return;
-        }throw winrt::hresult_error(DXGI_ERROR_NOT_FOUND,L"兼容方式要求显示器连接在处理显卡上；请选择 Windows 采集");
+        }throw winrt::hresult_error(DXGI_ERROR_NOT_FOUND,L"Compatible mode needs the display to be connected to the rendering GPU; choose Windows capture");
     }
 };
 ScreenCaptureSource::ScreenCaptureSource():p_(std::make_unique<Impl>()){}
@@ -381,9 +413,9 @@ ScreenCaptureSource::~ScreenCaptureSource(){close();}
 bool ScreenCaptureSource::open(const SourceOpenDesc& desc){
     close();p_=std::make_unique<Impl>();auto& p=*p_;
     try{
-        if(!ScreenCaptureOptions::parse(desc.path,p.options)||!desc.d3d12Device)throw winrt::hresult_error(E_INVALIDARG,L"屏幕采集参数无效");
+        if(!ScreenCaptureOptions::parse(desc.path,p.options)||!desc.d3d12Device)throw winrt::hresult_error(E_INVALIDARG,L"Invalid screen capture settings");
         const auto& o=p.options;HWND window=o.kind==ScreenTargetKind::Window?reinterpret_cast<HWND>(o.target):nullptr;
-        if(window){GetWindowThreadProcessId(window,&p.targetPid);if(!IsWindow(window)||p.targetPid==GetCurrentProcessId())throw winrt::hresult_error(E_INVALIDARG,L"窗口已关闭或属于 Veyra");}
+        if(window){GetWindowThreadProcessId(window,&p.targetPid);if(!IsWindow(window)||p.targetPid==GetCurrentProcessId())throw winrt::hresult_error(E_INVALIDARG,L"The window was closed or belongs to Veyra");}
         HMONITOR monitor=window?MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST):reinterpret_cast<HMONITOR>(o.target);
         p.otherDesktop=window&&vdesk::shellCloaked(window);
         if(p.otherDesktop)log::info("screen","target window is on another virtual desktop; WGC captures it while that desktop is hidden");
@@ -400,22 +432,34 @@ bool ScreenCaptureSource::open(const SourceOpenDesc& desc){
         check(p.consumer->OpenSharedHandle(handle.value,IID_PPV_ARGS(&p.fence)),"Open fence D3D12");
         if(o.kind==ScreenTargetKind::Monitor){excludeOwnWindows();p.exclusion=true;}
         if(o.method==ScreenCaptureMethod::Duplication){
-            if(o.cursor)throw winrt::hresult_error(E_NOTIMPL,L"兼容方式请关闭鼠标指针，或改用 Windows 采集");
+            if(o.cursor)throw winrt::hresult_error(E_NOTIMPL,L"In compatible mode, turn off the mouse pointer or use Windows capture");
             p.startDuplication();DXGI_OUTDUPL_DESC d{};p.duplication->GetDesc(&d);p.poolSize={int(d.ModeDesc.Width),int(d.ModeDesc.Height)};
         }else{
-            if(!GraphicsCaptureSession::IsSupported())throw winrt::hresult_error(E_NOTIMPL,L"系统不支持 Windows Graphics Capture");
-            auto interop=winrt::get_activation_factory<GraphicsCaptureItem,IGraphicsCaptureItemInterop>();
-            if(window)check(interop->CreateForWindow(window,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(p.item)),"CreateForWindow");
-            else check(interop->CreateForMonitor(monitor,winrt::guid_of<GraphicsCaptureItem>(),winrt::put_abi(p.item)),"CreateForMonitor");
+            if(!GraphicsCaptureSession::IsSupported())throw winrt::hresult_error(E_NOTIMPL,L"The system does not support Windows Graphics Capture");
+            winrt::agile_ref<GraphicsCaptureItem> agileItem;
+            HRESULT createHr=E_FAIL;
+            createCaptureItemOnSta(window,monitor,agileItem,createHr);
+            if(FAILED(createHr)){
+                const char* op=window?"CreateForWindow":"CreateForMonitor";
+                if(window&&createHr==E_ACCESSDENIED){
+                    log::error("screen",std::format("{} hr=0x{:08X} (STA; target window may be elevated/UIPI-blocked or DRM/protected)",op,uint32_t(createHr)));
+                    throw winrt::hresult_error(createHr,L"Unable to capture this window: the target window may be running as administrator (try running Veyra as administrator) or has screen-capture / DRM protection enabled");
+                }
+                check(createHr,op);
+            }
+            p.item=agileItem.get();
+            if(!p.item)check(E_FAIL,window?"CreateForWindow":"CreateForMonitor");
             ComPtr<IDXGIDevice> dxgi;check(device.As(&dxgi),"DXGI device");winrt::com_ptr<IInspectable> inspectable;
             check(CreateDirect3D11DeviceFromDXGIDevice(dxgi.Get(),inspectable.put()),"WinRT device");p.wrapped=inspectable.as<winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice>();
             p.poolSize=p.item.Size();p.pool=Direct3D11CaptureFramePool::CreateFreeThreaded(p.wrapped,DirectXPixelFormat(p.format),2,p.poolSize);
+            p.frameEvent=CreateEventW(nullptr,TRUE,FALSE,nullptr);
+            if(p.frameEvent)p.arrivedToken=p.pool.FrameArrived([ev=p.frameEvent](auto&&,auto&&){SetEvent(ev);});
             p.session=p.pool.CreateCaptureSession(p.item);p.session.IsCursorCaptureEnabled(o.cursor);
             if(o.borderless||o.kind==ScreenTargetKind::Monitor)p.dropBorder();
             p.updateRate(monitor);p.applyMinUpdateInterval();
             p.session.StartCapture();
         }
-        if(p.poolSize.Width<=int(o.left+o.right)||p.poolSize.Height<=int(o.top+o.bottom))throw winrt::hresult_error(E_INVALIDARG,L"裁剪范围超出画面");
+        if(p.poolSize.Width<=int(o.left+o.right)||p.poolSize.Height<=int(o.top+o.bottom))throw winrt::hresult_error(E_INVALIDARG,L"The crop is outside the picture");
         p.info.opened=true;p.info.kind=pipeline::SourceKind::ScreenCapture;p.info.width=p.poolSize.Width-o.left-o.right;p.info.height=p.poolSize.Height-o.top-o.bottom;p.info.displayAspect=(p.poolSize.Height-o.top-o.bottom)>0?double(p.poolSize.Width-o.left-o.right)/(p.poolSize.Height-o.top-o.bottom):0.0;
         p.updateRate(monitor);p.info.hardwareDecodeActive=true;
         p.info.videoDecodePath=o.method==ScreenCaptureMethod::Wgc?"WGC shared GPU":"DXGI duplication shared GPU";
@@ -423,22 +467,22 @@ bool ScreenCaptureSource::open(const SourceOpenDesc& desc){
         p.clockOffset=host100ns()-qpc100ns();p.lastFrameHost=host100ns();p.frame=av_frame_alloc();if(!p.frame)throw std::bad_alloc();
         log::info("screen",std::format("opened method={} target={} size={}x{} hdr={} fpsLimit={:.3f} followDisplay={} cursor={} borderless={} otherVirtualDesktop={} pool=6 cpuReadback=0 audioCapture=0",unsigned(o.method),o.target,p.info.width,p.info.height,p.hdr,p.info.averageFps,o.fps==0,o.cursor,o.borderless||o.kind==ScreenTargetKind::Monitor,p.otherDesktop));
         return true;
-    }catch(const winrt::hresult_error& e){p.message=std::format(L"屏幕采集失败 0x{:08X}：{}",uint32_t(e.code()),e.message().c_str());log::error("screen",winrt::to_string(p.message));}
-    catch(const std::exception& e){p.message=L"屏幕采集资源分配失败";log::error("screen",e.what());}
+    }catch(const winrt::hresult_error& e){p.message=std::format(L"Screen capture failed 0x{:08X}: {}",uint32_t(e.code()),e.message().c_str());log::error("screen",winrt::to_string(p.message));}
+    catch(const std::exception& e){p.message=L"Screen capture resource allocation failed";log::error("screen",e.what());}
     auto error=p.message;close();p.message=error;return false;
 }
 SourceReadStatus ScreenCaptureSource::read(pipeline::FramePacket& packet,const AVFrame** output){
     auto& p=*p_;*output=nullptr;if(!p.info.opened)return SourceReadStatus::Error;
     try{
         HWND window=p.options.kind==ScreenTargetKind::Window?reinterpret_cast<HWND>(p.options.target):nullptr;
-        if(window){DWORD pid=0;GetWindowThreadProcessId(window,&pid);if(!IsWindow(window)||pid!=p.targetPid){p.message=L"采集窗口已关闭，请重新选择窗口";return SourceReadStatus::Error;}
-            if(IsIconic(window)){p.message=L"窗口已最小化，等待恢复";p.wasWaiting=true;return SourceReadStatus::Waiting;}}
+        if(window){DWORD pid=0;GetWindowThreadProcessId(window,&pid);if(!IsWindow(window)||pid!=p.targetPid){p.message=L"The captured window was closed; choose a window again";return SourceReadStatus::Error;}
+            if(IsIconic(window)){p.message=L"The window is minimized; waiting for it to be restored";p.wasWaiting=true;return SourceReadStatus::Waiting;}}
         const auto now=host100ns();
         if(now-p.lastColorCheck>10000000){
             p.lastColorCheck=now;
             const auto monitor=window?MonitorFromWindow(window,MONITOR_DEFAULTTONEAREST):reinterpret_cast<HMONITOR>(p.options.target);
             MONITORINFO mi{sizeof(mi)};
-            if(!GetMonitorInfoW(monitor,&mi)){p.message=L"显示器已断开，请重新选择目标";return SourceReadStatus::Error;}
+            if(!GetMonitorInfoW(monitor,&mi)){p.message=L"The display was disconnected; choose the target again";return SourceReadStatus::Error;}
             if(window){
                 // Switching virtual desktops (or moving the window to another one)
                 // keeps the session; only the explanation for a quiet window changes.
@@ -467,6 +511,7 @@ SourceReadStatus ScreenCaptureSource::read(pipeline::FramePacket& packet,const A
             if(!fi.LastPresentTime.QuadPart)return SourceReadStatus::Waiting;
             LARGE_INTEGER freq{};QueryPerformanceFrequency(&freq);pts=int64_t(static_cast<long double>(fi.LastPresentTime.QuadPart)*10000000/freq.QuadPart)+p.clockOffset;++p.metrics.received;
         }else{
+            if(p.frameEvent)ResetEvent(p.frameEvent);
             for(unsigned i=0;i<2;++i){auto next=p.pool.TryGetNextFrame();if(!next)break;if(captured){captured.Close();++p.metrics.dropped;}captured=std::move(next);++p.metrics.received;}
             if(!captured){
                 // Apply a settled size even when no further frame arrives.
@@ -493,9 +538,9 @@ SourceReadStatus ScreenCaptureSource::read(pipeline::FramePacket& packet,const A
         // 2026-10-27). The accumulated deadline still holds the average to the limit.
         if(pts<=p.lastPts||pts<p.nextPts-p.interval()/4){++p.metrics.dropped;return SourceReadStatus::Waiting;}
         D3D11_TEXTURE2D_DESC td{};texture->GetDesc(&td);
-        if(td.Format!=p.format)throw winrt::hresult_error(E_UNEXPECTED,L"采集颜色格式发生变化，请重新连接");
+        if(td.Format!=p.format)throw winrt::hresult_error(E_UNEXPECTED,L"The capture color format changed; reconnect");
         const auto& o=p.options;unsigned w=std::min(td.Width,unsigned(p.poolSize.Width)),h=std::min(td.Height,unsigned(p.poolSize.Height));
-        if(w<=o.left+o.right||h<=o.top+o.bottom){p.message=L"窗口小于裁剪范围，等待尺寸恢复";p.wasWaiting=true;return SourceReadStatus::Waiting;}
+        if(w<=o.left+o.right||h<=o.top+o.bottom){p.message=L"The window is smaller than the crop; waiting for its size to come back";p.wasWaiting=true;return SourceReadStatus::Waiting;}
         w-=o.left+o.right;h-=o.top+o.bottom;
         av_frame_unref(p.frame);auto slot=p.acquire(w,h);if(!slot){++p.metrics.dropped;return SourceReadStatus::Waiting;}
         D3D11_BOX box{o.left,o.top,0,o.left+w,o.top+h,1};p.context->CopySubresourceRegion(slot->producer.Get(),0,0,0,0,texture.Get(),0,&box);
@@ -521,13 +566,15 @@ SourceReadStatus ScreenCaptureSource::read(pipeline::FramePacket& packet,const A
         p.metrics.ageMs=double(packet.arrivalHost100ns-now)/10000;
         if(p.metrics.delivered==1||p.metrics.delivered%300==0)log::info("screen-timing",std::format("readCpuMs={:.3f} compositorToReadMs={:.3f} delivered={} received={} dropped={}",p.metrics.ageMs,double(packet.arrivalHost100ns-pts)/10000,p.metrics.delivered,p.metrics.received,p.metrics.dropped));
         *output=p.frame;return SourceReadStatus::Frame;
-    }catch(const winrt::hresult_error& e){p.message=std::format(L"屏幕采集错误 0x{:08X}：{}",uint32_t(e.code()),e.message().c_str());log::error("screen",winrt::to_string(p.message));return SourceReadStatus::Error;}
-    catch(const std::exception& e){p.message=L"屏幕采集资源分配失败";log::error("screen",e.what());return SourceReadStatus::Error;}
+    }catch(const winrt::hresult_error& e){p.message=std::format(L"Screen capture error 0x{:08X}: {}",uint32_t(e.code()),e.message().c_str());log::error("screen",winrt::to_string(p.message));return SourceReadStatus::Error;}
+    catch(const std::exception& e){p.message=L"Screen capture resource allocation failed";log::error("screen",e.what());return SourceReadStatus::Error;}
 }
 void ScreenCaptureSource::close()noexcept{
     if(!p_)return;
+    try{if(p_->pool&&p_->arrivedToken.value){p_->pool.FrameArrived(p_->arrivedToken);p_->arrivedToken={};}}catch(...){}
     try{if(p_->session)p_->session.Close();}catch(...){}
     try{if(p_->pool)p_->pool.Close();}catch(...){}
+    if(p_->frameEvent){CloseHandle(p_->frameEvent);p_->frameEvent=nullptr;}
     p_->session=nullptr;p_->pool=nullptr;p_->item=nullptr;p_->wrapped=nullptr;p_->duplication.Reset();
     if(p_->exclusion){restoreOwnWindows();p_->exclusion=false;}
     av_frame_free(&p_->frame);p_->slots={};p_->fence.Reset();p_->producerFence.Reset();p_->context.Reset();p_->device.Reset();p_->consumer.Reset();p_->info.opened=false;
@@ -535,4 +582,5 @@ void ScreenCaptureSource::close()noexcept{
 const SourceInfo& ScreenCaptureSource::info()const{return p_->info;}
 std::wstring ScreenCaptureSource::status()const{return p_->message;}
 ScreenCaptureMetrics ScreenCaptureSource::metrics()const{return p_->metrics;}
+void* ScreenCaptureSource::frameEvent()const{return p_?p_->frameEvent:nullptr;}
 }

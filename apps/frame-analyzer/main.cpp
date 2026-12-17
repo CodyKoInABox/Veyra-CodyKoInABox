@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// veyra_frame_analyzer — offline analysis of Veyra 性能诊断 packages.
+// veyra_frame_analyzer - offline analysis of Veyra performance diagnostic packages.
 //
 //   veyra_frame_analyzer analyze <folder | trace.csv | veyra-qml.log> [--out <dir>] [--quiet]
 //                                [--warmup <seconds>] [--target-fps <fps>]
-//   veyra_frame_analyzer compare <A> <B> [--out <dir>]     (folders or Veyra诊断_*.zip)
+//   veyra_frame_analyzer compare <A> <B> [--out <dir>] (folders or Veyra diagnostic_*.zip)
 //
 // Reads only the files it is given and writes only into the output folder.
 // Nothing is sent anywhere.
@@ -158,7 +158,7 @@ int wmain(int argc, wchar_t** argv) {
         }
         if (command == L"compare" && positional.size() == 2) {
             const fs::path a = fs::absolute(positional[0]), b = fs::absolute(positional[1]);
-            if (out.empty()) out = a.parent_path() / L"Veyra诊断对比";
+            if (out.empty()) out = a.parent_path() / L"Veyra diagnostics compare";
             fs::create_directories(out);
             ExtractionDirectory scratchA, scratchB;
             const fs::path fa = packageFolder(a, scratchA, error);

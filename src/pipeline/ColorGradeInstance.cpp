@@ -85,6 +85,17 @@ void ColorGradeInstance::createViews(ID3D12Device* device,DescriptorStager& stag
 }
 bool ColorGradeInstance::dispatch(ID3D12GraphicsCommandList* list,StateTracker& tracker,uint32_t slot,uint32_t width,uint32_t height,bool hdrWorking){
     if(slot>=uploads_.size()||!input_||!output_||input_==output_)return false;
+    if(tables_.identity){
+        const auto source=input_->GetDesc(),target=output_->GetDesc();
+        if(source.Format==target.Format&&source.Width==target.Width&&source.Height==target.Height){
+            tracker.transition(list,input_,D3D12_RESOURCE_STATE_COPY_SOURCE);
+            tracker.transition(list,output_,D3D12_RESOURCE_STATE_COPY_DEST);
+            list->CopyResource(output_,input_);
+            tracker.transition(list,input_,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            tracker.transition(list,output_,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            return true;
+        }
+    }
     auto copy=[&](ID3D12Resource* dst,ID3D12Resource* src,UINT w,UINT h,UINT d,UINT pitch){
         tracker.transition(list,dst,D3D12_RESOURCE_STATE_COPY_DEST);
         D3D12_TEXTURE_COPY_LOCATION target{},source{};target.pResource=dst;target.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -104,13 +115,15 @@ bool ColorGradeInstance::dispatch(ID3D12GraphicsCommandList* list,StateTracker& 
         dirty_=false;
     }
     if(lutPending_){copy(lut_.Get(),lutUpload_.Get(),lutSize_,lutSize_,lutSize_,lutPitch_);lutPending_=false;}
-    tracker.transition(list,input_,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    tracker.transition(list,output_,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    tracker.transitionGroup(list, {
+        {input_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE},
+        {output_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS},
+    });
     float c[4+kColorGradeConstantCount]={std::bit_cast<float>(width),std::bit_cast<float>(height),hdrWorking?80.0f/203.0f:1.0f,exposureOnly_?1.0f:0.0f};
     packColorGradeConstants(tables_,c+4);
     pass_.bind(list,c,gpuHandleOf(pass_,0).ptr,gpuHandleOf(pass_,1).ptr,gpuHandleOf(pass_,8).ptr);
     list->Dispatch((width+15)/16,(height+15)/16,1);
-    tracker.uavBarrier(list,output_);
+    // detail_.run, or the transition after it, orders this write before the next read.
     (void)detail_.run(list,tracker,output_,settings_,hdrWorking);
     tracker.transition(list,output_,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     return true;

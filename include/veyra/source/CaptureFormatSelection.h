@@ -85,7 +85,7 @@ inline bool captureMjpegFormat(const CaptureFormat& format){
     return pixel==L"MJPEG"||pixel==L"MJPG";
 }
 inline std::wstring captureResolutionLabel(const CaptureFormat& format){
-    if(format.automatic)return L"自动检测实际信号";
+    if(format.automatic)return L"Detect the input signal automatically";
     return std::format(L"{} × {}",format.width,format.height);
 }
 // The rates people pick. A driver rate counts as one of them within 0.15 %, which also covers
@@ -96,20 +96,20 @@ inline bool captureCommonFrameRate(double fps){
     return std::any_of(std::begin(common),std::end(common),[fps](double rate){return std::abs(fps-rate)<=rate*0.0015;});
 }
 inline std::wstring captureFrameRateLabel(const CaptureFormat& format){
-    if(format.automatic)return L"跟随实际信号";
-    if(format.fps<=0)return L"设备默认帧率";
+    if(format.automatic)return L"Follow the input signal";
+    if(format.fps<=0)return L"Device default frame rate";
     auto label=std::format(L"{:.3f} fps",format.fps);
     if(!format.scan.empty())label+=L" · "+format.scan;
     return label;
 }
 inline std::wstring capturePixelLabel(const CaptureFormat& format,bool ambiguous){
-    std::wstring label=format.pixel.empty()?L"未知格式":format.pixel;
+    std::wstring label=format.pixel.empty()?L"Unknown format":format.pixel;
     if(ambiguous){
         if(!format.scan.empty())label+=L" · "+format.scan;
         label+=std::format(L" [format {}] · {} x100ns",format.index,format.interval100ns);
     }
-    if(format.driverCurrent)label+=L" · 驱动默认";
-    if(!format.supported)label+=L" · 当前播放器不支持";
+    if(format.driverCurrent)label+=L" · Driver default";
+    if(!format.supported)label+=L" · Unsupported by this player";
     return label;
 }
 inline std::vector<CaptureFormatOption> captureResolutionOptions(std::span<const CaptureFormat> formats){
@@ -139,7 +139,7 @@ inline std::vector<CaptureFormatOption> captureFrameRateOptions(std::span<const 
     return out;
 }
 // Some drivers list every rate from 1 to 120 fps for each format (logs(18)). The menu shows
-// one row per common rate; the rest wait behind 显示全部可用帧率. The selected rate is always
+// one row per common rate; the rest wait behind displays all available frame rates. The selected rate is always
 // listed, and a resolution offering no common rate lists everything. Either list runs from the
 // highest rate down (signal-following/default rows first; progressive before interlaced).
 // `hidden` counts the rows the short list leaves out (0 when there is nothing more to show).
@@ -217,15 +217,18 @@ inline const CaptureFormat* retargetCaptureFormat(std::span<const CaptureFormat>
     return sameBoth?sameBoth:samePixel;
 }
 
-inline std::wstring capturePathOptions(double fps,std::wstring_view encodedKey){
+constexpr bool validCaptureAudioChannels(unsigned channels) { return channels == 0 || channels == 6 || channels == 8; }
+
+inline std::wstring capturePathOptions(double fps,std::wstring_view encodedKey,unsigned audioChannels=0){
     std::wstring result;
     if(fps>0)result=std::format(L"?fps={:.6f}",fps);
     if(!encodedKey.empty())result+=std::format(L"{}format={}",result.empty()?L"?":L"&",encodedKey);
+    if(audioChannels)result+=std::format(L"{}audioChannels={}",result.empty()?L"?":L"&",audioChannels);
     return result;
 }
 
-inline bool parseCapturePathOptions(std::wstring_view query,double& fps,std::wstring& encodedKey){
-    fps=0;encodedKey.clear();bool haveFps=false,haveKey=false;
+inline bool parseCapturePathOptions(std::wstring_view query,double& fps,std::wstring& encodedKey,unsigned& audioChannels){
+    fps=0;encodedKey.clear();audioChannels=0;bool haveFps=false,haveKey=false;
     if(query.empty())return false;
     while(!query.empty()){
         const auto end=query.find(L'&');const auto option=query.substr(0,end);
@@ -236,6 +239,9 @@ inline bool parseCapturePathOptions(std::wstring_view query,double& fps,std::wst
             const auto key=option.substr(7);
             if(haveKey||key.empty()||key.size()>4096||key.size()%4||key.find_first_not_of(L"0123456789abcdefABCDEF")!=std::wstring_view::npos)return false;
             haveKey=true;encodedKey=key;
+        }else if(option==L"audioChannels=6"||option==L"audioChannels=8"){
+            if(audioChannels)return false;
+            audioChannels=option.back()==L'6'?6:8;
         }else return false;
         if(end==std::wstring_view::npos)break;
         query.remove_prefix(end+1);

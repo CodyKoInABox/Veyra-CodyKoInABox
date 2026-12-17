@@ -4,7 +4,7 @@
 // Field crashes 2026-10-01: with RivaTuner Statistics Server (MSI Afterburner's on-screen
 // display, RTSSHooks64.dll) injected, every session that turned XeSS frame generation on
 // crashed inside d3d11.dll a second or two later: RTSS draws its OSD with D3D11On12 into
-// the XeSS proxy swapchain. GamePP (游加加) held swapchain buffers so every resize failed
+// the XeSS proxy swapchain. GamePP held swapchain buffers so every resize failed
 // and the driver crashed on a window change. The same tools are fine with the ordinary
 // DXGI swapchain and with DLSS frame generation.
 #include <windows.h>
@@ -93,7 +93,7 @@ template <class Match> inline bool processRunning(Match match) {
     return false;
 }
 
-// NVIDIA's in-game overlay is switched on: NVIDIA App's "NVIDIA 信息浮窗" runs
+// NVIDIA's in-game overlay is switched on: NVIDIA App's "NVIDIA Information Overlay" runs
 // NVIDIA Overlay.exe, GeForce Experience's in-game overlay runs NVIDIA Share.exe; both
 // exit when the overlay is switched off. nvspcap64.dll alone says nothing: the driver
 // loads it into every Direct3D process whether or not the overlay is on.
@@ -112,7 +112,7 @@ inline bool nvidiaOverlayRunning() {
     });
 }
 
-// GamePP (游戏加加, GamePP.exe and its GamePP* helpers) injects GPP64.dll (overlay),
+// GamePP (GamePP.exe and its GamePP* helpers) injects GPP64.dll (overlay),
 // GameTracker64.dll and shade64.dll (filters) into programs it treats as games. Field
 // dump 2026-10-01: with them injected, the video's and the interface's swapchains both
 // failed every ResizeBuffers and the driver crashed on a window change; the same
@@ -125,19 +125,64 @@ inline bool gamePPInjected() {
     return GetModuleHandleW(L"GPP64.dll") || GetModuleHandleW(L"GameTracker64.dll") || GetModuleHandleW(L"shade64.dll");
 }
 
-// 抖音直播伴侣 (Douyin live companion): the launcher 直播伴侣.exe and its capture and
-// encoding engine MediaSDK_Server.exe (named in the vendor's guide 如何设置直播伴侣以高性能
-// 模式运行). Field logs 2026-10-15 (RTX 4070 SUPER, driver 616.64, capture with NR and
+// Douyin live companion: the launcher live companion.exe and its capture and
+// encoding engine MediaSDK_Server.exe (named in the vendor's guide How to set up Live Companion for high performance
+// mode running). Field logs 2026-10-15 (RTX 4070 SUPER, driver 616.64, capture with NR and
 // NVIDIA optical flow): the GPU hung (nvlddmkm 153, DXGI_ERROR_DEVICE_HUNG) a few
 // minutes into capture, twice within three minutes, also with the interface drawn in
 // software; the user ties the hangs to the companion running. Not installed here.
 inline bool douyinLiveCompanionRunning() {
-    // 直播伴侣.exe, spelled as code points so the interface-string extractor
+    // Live Companion.exe, spelled as code points so the interface-string extractor
     // (scripts/i18n/extract.py) does not take the process name for UI text.
     static constexpr wchar_t launcher[] = {0x76F4, 0x64AD, 0x4F34, 0x4FA3, L'.', L'e', L'x', L'e', 0};
     return processRunning([](const wchar_t* name) {
         return _wcsicmp(name, launcher) == 0 || _wcsicmp(name, L"MediaSDK_Server.exe") == 0;
     });
+}
+
+// Single-snapshot probe of all known overlay / capture tools (replaces 4-5
+// separate CreateToolhelp32Snapshot kernel walks during startup and polling).
+struct PresentationOverlayScan {
+    bool rivaTuner = false;
+    bool nvidiaOverlay = false;
+    bool gamePP = false;
+    bool douyin = false;
+    bool obs = false;   // OBS Studio (O1, deep-perf 2026-11-30: live broadcast / OBS compatible "auto")
+};
+
+inline PresentationOverlayScan scanPresentationOverlays() {
+    PresentationOverlayScan out;
+    static constexpr wchar_t douyinLauncher[] = {0x76F4, 0x64AD, 0x4F34, 0x4FA3, L'.', L'e', L'x', L'e', 0};
+    const HANDLE raw = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (raw == INVALID_HANDLE_VALUE) return out;
+    struct Snapshot { HANDLE handle; ~Snapshot() { CloseHandle(handle); } } snapshot{raw};
+    PROCESSENTRY32W process{};
+    process.dwSize = sizeof(process);
+    bool rtssServer = false;
+    for (BOOL found = Process32FirstW(snapshot.handle, &process); found;
+         found = Process32NextW(snapshot.handle, &process)) {
+        const wchar_t* name = process.szExeFile;
+        if (!rtssServer && _wcsicmp(name, L"RTSS.exe") == 0) rtssServer = true;
+        if (!out.nvidiaOverlay && (_wcsicmp(name, L"NVIDIA Overlay.exe") == 0 || _wcsicmp(name, L"NVIDIA Share.exe") == 0))
+            out.nvidiaOverlay = true;
+        if (!out.gamePP && _wcsnicmp(name, L"GamePP", 6) == 0)
+            out.gamePP = true;
+        if (!out.douyin && (_wcsicmp(name, douyinLauncher) == 0 || _wcsicmp(name, L"MediaSDK_Server.exe") == 0))
+            out.douyin = true;
+        if (!out.obs && (_wcsicmp(name, L"obs64.exe") == 0 || _wcsicmp(name, L"obs32.exe") == 0 || _wcsicmp(name, L"obs.exe") == 0))
+            out.obs = true;
+    }
+    if (rtssServer) {
+        HANDLE map = OpenFileMappingW(FILE_MAP_READ, FALSE, L"RTSSSharedMemoryV2");
+        if (map) {
+            if (const auto* header = static_cast<const DWORD*>(MapViewOfFile(map, FILE_MAP_READ, 0, 0, sizeof(DWORD)))) {
+                out.rivaTuner = header[0] == 0x52545353;
+                UnmapViewOfFile(header);
+            }
+            CloseHandle(map);
+        }
+    }
+    return out;
 }
 
 // RTSS reads this variable from the process it hooks whenever it (re)loads its profile for

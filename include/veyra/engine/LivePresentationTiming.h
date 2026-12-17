@@ -69,8 +69,12 @@ class LiveArrivalSmoother {
 public:
     static constexpr double kGain=.1,kDriftGain=kGain*kGain/4;
     static constexpr int64_t kLead100ns=5000;
+    // Live capture-pair anchor lead when paired with LivePairLatency (+0.50 ms Balanced /
+    // +0.25 ms UltraLow): avoids the -0.25 ms negative net margin in UltraLow and 0.00 ms
+    // net margin in Balanced while keeping positive headroom without noticeable added latency.
+    static constexpr int64_t kPairLead100ns=2000;
     void reset(){offset_=drift_=outside_=0;samples_=0;}
-    int64_t anchor(int64_t source,int64_t callback,int64_t interval){
+    int64_t anchor(int64_t source,int64_t callback,int64_t interval,int64_t lead=kLead100ns){
         const double measured=double(callback-source),error=measured-offset_;
         const bool outside=samples_&&std::abs(error)>double(std::min<int64_t>(interval/3,80000));
         if(outside&&error*outside_<=0)outside_=error;
@@ -84,7 +88,7 @@ public:
             else{offset_+=kGain*error+drift_;drift_+=kDriftGain*error;}
             jitter_+=.02*(std::abs(error)-jitter_);
         }
-        return source+std::llround(offset_)-kLead100ns;
+        return source+std::llround(offset_)-lead;
     }
     // Reuse the capture clock offset for content timestamps. Center the
     // one-slot sampling uncertainty so a late sample can still reach its first deadline.
@@ -100,6 +104,9 @@ public:
 // is jittery. Return zero for the original ready-driven path. The deadline
 // follows the clock gradually and can hold a real frame for at most half of
 // its sample period (up to 8 ms). It never schedules another copy of a frame.
+// The engine applies the result only when liveCapturePaceHolds is true
+// (explicit VSync, variable refresh off). Automatic and tearing submit the
+// newest frame; waiting here would leave the previous one on screen.
 class LiveCapturePacer {
 public:
     static constexpr int64_t kMaxHold100ns = 80000;

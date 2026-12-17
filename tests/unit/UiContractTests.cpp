@@ -8,6 +8,8 @@
 #include "veyra/engine/EngineController.h"
 #include "veyra/engine/EffectChain.h"
 #include "../../apps/veyra/ui/LiveStatusHistory.h"
+#include "../../apps/veyra/ui/GpuAdapterFilter.h"
+#include "veyra/sink/AnnexBParameterSets.h"
 #include "veyra/sink/AudioGain.h"
 #include "veyra/engine/PreviewView.h"
 #include "veyra/source/CaptureAudioClock.h"
@@ -41,6 +43,16 @@ void loginStartupContracts(const std::filesystem::path& output) {
 
     require(startup::executableForPlayer(version) == launcher && startup::executableForPlayer(nextVersion) == launcher,
             "update or rollback keeps the same root launcher");
+    const auto stablePlayer = package / activeFolder / playerName;
+    fs::create_directories(stablePlayer.parent_path());
+    std::ofstream(stablePlayer, std::ios::binary).put('v');
+    require(startup::executableForPlayer(stablePlayer) == stablePlayer,
+            "v2 app/ requires current-version.txt before resolving to the root launcher");
+    std::ofstream(package / versionState, std::ios::binary) << "2.2.4\n\n";
+    require(startup::executableForPlayer(stablePlayer) == launcher,
+            "v2 app/ portable layout with current-version.txt resolves to the root launcher");
+    require(activeVersionDirectory(package, installedVersions(package)) == package / activeFolder,
+            "v2 app/ activates when no same-version legacy versions/ directory shadows it");
     require(startup::executableForPlayer(standalone) == standalone, "standalone resolves its actual player");
     const auto command = startup::commandFor(launcher);
     const auto standaloneCommand = startup::commandFor(standalone);
@@ -143,7 +155,7 @@ void outputRateContracts(){
     DashboardHistory h;auto s=live();
     s.applied.content=engine::ContentRate::Auto;s.contentFps=30;s.metrics.flow.presentSubmitFps=30;
     settle(h,s,30);
-    require(std::abs(h.output.targetFps-30)<.01&&!h.overloaded&&std::wstring(h.rateStatus(s))==L"正常","60Hz transport with 30 unique frames is healthy at 30fps");
+    require(std::abs(h.output.targetFps-30)<.01&&!h.overloaded&&std::wstring(h.rateStatus(s))==L"Normal","60Hz transport with 30 unique frames is healthy at 30fps");
     require(h.output.deduplicating,"dedup reason requires observed intentional skips");
     s.metrics.flow.presentSubmitFps=15;settle(h,s,30);
     require(h.overloaded,"real output deficit remains visible after dedup");
@@ -160,18 +172,18 @@ void outputRateContracts(){
     require(h.output.targetFps==30&&!h.overloaded,"60-to-30 and its skip counter are counted once");
     h={};s=live();s.captureFps=40;s.applied.content=engine::ContentRate::Auto;s.contentFps=20;
     s.metrics.flow.presentSubmitFps=20;settle(h,s,20);
-    require(!h.overloaded&&h.inputLimited&&std::wstring(h.rateStatus(s))==L"输入帧率不足","dedup never hides a deficient input");
+    require(!h.overloaded&&h.inputLimited&&std::wstring(h.rateStatus(s))==L"Input frame rate too low","dedup never hides a deficient input");
     s.applied.multiplier=2;s.fgBudgetLimited=true;
     settle(h,s,20);
-    require(h.fgScheduleLimited(s)&&std::wstring(h.rateStatus(s))==L"输入帧率不足",
+    require(h.fgScheduleLimited(s)&&std::wstring(h.rateStatus(s))==L"Input frame rate too low",
             "an input warning still exposes a concurrent frame generation reduction");
     h={};s=live();s.applied.multiplier=4;s.presentationEffective.display=engine::DisplaySync::Vsync;
     s.metrics.flow.presentSubmitFps=60;settle(h,s,0,{60});
     require(h.output.targetFps==60&&h.output.displayLimited&&!h.overloaded,"VSync target is bounded by the actual display");
     s.fgBudgetLimited=true;settle(h,s,0,{60});
-    require(std::wstring(h.rateStatus(s))==L"正常","meeting a display-limited target is normal despite redundant FG admission being reduced");
+    require(std::wstring(h.rateStatus(s))==L"Normal","meeting a display-limited target is normal despite redundant FG admission being reduced");
     s.metrics.flow.presentSubmitFps=45;settle(h,s,0,{60});
-    require(h.overloaded&&std::wstring(h.rateStatus(s))!=L"正常","VSync cannot hide output below its effective target");
+    require(h.overloaded&&std::wstring(h.rateStatus(s))!=L"Normal","VSync cannot hide output below its effective target");
     h={};s=live();s.applied.multiplier=4;s.presentationEffective.display=engine::DisplaySync::Automatic;
     s.metrics.flow.presentSubmitFps=60;settle(h,s,0,{60});
     require(h.overloaded&&h.output.targetFps==240&&!h.output.displayLimited,"Automatic replaces unshown frames instead of waiting, so the refresh rate is not its submission target");
@@ -211,10 +223,10 @@ void outputRateContracts(){
     settle(h,s,30);s.applied.content=engine::ContentRate::Transport;++s.applied.revision;
     h.sample(s,{0,false,6});require(h.skipped.empty()&&!h.output.deduplicating&&h.output.targetFps==60,"source-timestamp mode revokes dedup history");
     s.applied.multiplier=2;s.fgBudgetLimited=true;settle(h,s,0);
-    require(std::wstring(h.rateStatus(s))==L"补帧调度降档","uncapped FG admission shortfall retains its own warning");
+    require(std::wstring(h.rateStatus(s))==L"Frame generation stepped down","uncapped FG admission shortfall retains its own warning");
     std::cout<<"PASS output-rate policy: dedup, static, half-rate, display sync, caps, provider, speed, comparison, real deficits and resets\n";
 }
-// 设置 → 界面绘制 (2026-10-26): software unless GPU is chosen; the OBS and 监控软件兼容
+// Settings → Interface Drawing (2026-10-26): software unless GPU is chosen; the OBS and monitoring software compatible
 // rules and VEYRA_UI_RHI keep the meaning they had before the default changed.
 static void interfaceRendererContracts(){
     using namespace veyra::ui;
@@ -235,6 +247,17 @@ static void interfaceRendererContracts(){
     for(bool gpu:{false,true})for(bool forced:{false,true}){
         d=decide(gpu,true,true,true,false,forced);
         require(d.software&&d.reason==R::ObsGameCapture&&!d.overlayCompat,"OBS game capture always draws in software");
+        using Mode=veyra::ui::ObsCompatibility;
+        using veyra::ui::obsCompatibilityEnabled;
+        using veyra::ui::obsCompatibilityMode;
+        require(obsCompatibilityMode("",std::nullopt)==Mode::Automatic,"fresh streaming compatibility uses Auto");
+        require(obsCompatibilityMode("",true)==Mode::On&&obsCompatibilityMode("",false)==Mode::Off,
+                "old explicit OBS preferences retain their setting");
+        require(obsCompatibilityMode("auto",false)==Mode::Automatic&&obsCompatibilityMode("off",true)==Mode::Off,
+                "new streaming preference takes precedence over the old switch");
+        require(!obsCompatibilityEnabled(Mode::Automatic,false)&&obsCompatibilityEnabled(Mode::Automatic,true)&&
+                obsCompatibilityEnabled(Mode::On,false)&&!obsCompatibilityEnabled(Mode::Off,true),
+                "Auto, On and Off cover real OBS start and stop");
     }
     d=decide(false,false,true,true,false,false);
     require(d.software&&d.reason==R::OverlayCompat&&d.overlayCompat,"software default with an overlay still reports the compatibility rule");
@@ -244,8 +267,123 @@ static void interfaceRendererContracts(){
     }
     std::cout<<"PASS interface renderer: software default, GPU choice, OBS / overlay compatibility and VEYRA_UI_RHI precedence\n";
 }
+void gpuAdapterFilterContracts(){
+    // A virtual display driver (GameViewer / UU remote on the test machine) lists the
+    // RTX 5070 a second time with the same ids and memory; only the real one has engine
+    // counters (563e18a3; 2.2.3 stabilisation P1, B6).
+    using namespace veyra::ui::gpu_adapters;
+    const uint64_t vram=11943ull<<20;
+    const std::vector<Candidate> all{{0x10DE,0x2f04,0x205d1b4c,0x1311D,vram},{0x1002,0x13c0,0x88771043,0x1715E,485ull<<20},{0x10DE,0x2f04,0x205d1b4c,0x25461,vram}};
+    const auto provisional=filter(all,{});
+    require(provisional.size()==3&&provisional[0].id=="10de:2f04:205d1b4c"&&provisional[2].id=="10de:2f04:205d1b4c#1","before counters arrive the list is provisional and keeps ordinal ids");
+    const auto real=filter(all,{0x1311D,0x1715E});
+    require(real.size()==2&&real[0].id=="10de:2f04:205d1b4c"&&real[0].index==0&&real[1].index==1,"the shadow adapter with the same vendor, device and memory is dropped once engine counters are known");
+    const std::vector<Candidate> shadowFirst{all[2],all[1],all[0]};
+    const auto reordered=filter(shadowFirst,{0x1311D,0x1715E});
+    require(reordered.size()==2&&reordered[1].id=="10de:2f04:205d1b4c"&&shadowFirst[reordered[1].index].luid==0x1311D,"the real card keeps its plain id when the shadow enumerates first");
+    const std::vector<Candidate> twins{{0x10DE,0x2f04,1,10,vram},{0x10DE,0x2f04,1,11,vram}};
+    const auto both=filter(twins,{10,11});
+    require(both.size()==2&&both[0].id=="10de:2f04:00000001"&&both[1].id=="10de:2f04:00000001#1","two identical real cards are both listed");
+    require(filter({{0x1234,1,1,7,0}},{}).empty(),"a zero-memory adapter of another vendor is not listed before counters arrive");
+}
+void annexBParameterSetsContracts(){
+    using veyra::sink::extractAnnexBParameterSets;
+    using veyra::sink::containsAnnexBIdr;
+    require(extractAnnexBParameterSets(nullptr,0,false).empty()&&!containsAnnexBIdr(nullptr,0,false),
+            "null buffer returns empty parameter sets and no IDR");
+    const std::vector<uint8_t> tiny{0x00,0x00,0x01};
+    require(extractAnnexBParameterSets(tiny.data(),tiny.size(),false).empty()&&!containsAnnexBIdr(tiny.data(),tiny.size(),false),
+            "start-code-only buffer returns empty and no IDR");
+
+    // H.264 4-byte start codes: SPS (7) + PPS (8) + IDR (5)
+    const std::vector<uint8_t> h264FourByte{
+        0x00,0x00,0x00,0x01, 0x67,0x64,0x00,0x1F,
+        0x00,0x00,0x00,0x01, 0x68,0xEE,0x3C,0x80,
+        0x00,0x00,0x00,0x01, 0x65,0x88,0x84
+    };
+    const std::vector<uint8_t> h264Expected{
+        0x00,0x00,0x00,0x01, 0x67,0x64,0x00,0x1F,
+        0x00,0x00,0x00,0x01, 0x68,0xEE,0x3C,0x80
+    };
+    require(extractAnnexBParameterSets(h264FourByte.data(),h264FourByte.size(),false)==h264Expected,
+            "H.264 4-byte start codes extract SPS and PPS without IDR slice");
+    require(containsAnnexBIdr(h264FourByte.data(),h264FourByte.size(),false),
+            "H.264 IDR (NAL 5) detected with 4-byte start code");
+
+    // H.264 3-byte start codes + duplicate SPS dedup + non-IDR slice (NAL 1)
+    const std::vector<uint8_t> h264ThreeByte{
+        0x00,0x00,0x01, 0x67,0x64,0x00,0x1F,
+        0x00,0x00,0x01, 0x67,0x64,0x00,0x1F,
+        0x00,0x00,0x01, 0x68,0xEE,0x3C,0x80,
+        0x00,0x00,0x01, 0x41,0x9A,0x22
+    };
+    require(extractAnnexBParameterSets(h264ThreeByte.data(),h264ThreeByte.size(),false)==h264Expected,
+            "H.264 3-byte start codes normalize to 4-byte prefixes and dedup identical SPS");
+    require(!containsAnnexBIdr(h264ThreeByte.data(),h264ThreeByte.size(),false),
+            "H.264 non-IDR slice is not reported as IDR");
+    const std::vector<uint8_t> h264ThreeByteIdr{0x00,0x00,0x01,0x65,0x88};
+    require(containsAnnexBIdr(h264ThreeByteIdr.data(),h264ThreeByteIdr.size(),false),
+            "H.264 3-byte start code IDR detected");
+
+    // H.264 missing PPS or SPS returns empty
+    const std::vector<uint8_t> h264NoPps{0x00,0x00,0x00,0x01,0x67,0x64,0x00,0x1F,0x00,0x00,0x00,0x01,0x65,0x88};
+    const std::vector<uint8_t> h264NoSps{0x00,0x00,0x00,0x01,0x68,0xEE,0x3C,0x80,0x00,0x00,0x00,0x01,0x65,0x88};
+    require(extractAnnexBParameterSets(h264NoPps.data(),h264NoPps.size(),false).empty(),
+            "H.264 without PPS returns empty");
+    require(extractAnnexBParameterSets(h264NoSps.data(),h264NoSps.size(),false).empty(),
+            "H.264 without SPS returns empty");
+
+    // HEVC mixed 3-byte & 4-byte start codes: VPS (32) + SPS (33) + PPS (34) + IDR_W_RADL (19)
+    const std::vector<uint8_t> hevcKey{
+        0x00,0x00,0x00,0x01, 0x40,0x01,0x0C,0x01,
+        0x00,0x00,0x01,      0x42,0x01,0x01,0x01,
+        0x00,0x00,0x00,0x01, 0x44,0x01,0xC0,0xF2,
+        0x00,0x00,0x01,      0x26,0x01,0xAF,0x08
+    };
+    const std::vector<uint8_t> hevcExpected{
+        0x00,0x00,0x00,0x01, 0x40,0x01,0x0C,0x01,
+        0x00,0x00,0x00,0x01, 0x42,0x01,0x01,0x01,
+        0x00,0x00,0x00,0x01, 0x44,0x01,0xC0,0xF2
+    };
+    require(extractAnnexBParameterSets(hevcKey.data(),hevcKey.size(),true)==hevcExpected,
+            "HEVC extracts VPS/SPS/PPS with normalized 4-byte start codes");
+    require(containsAnnexBIdr(hevcKey.data(),hevcKey.size(),true),
+            "HEVC IDR_W_RADL (NAL 19) detected");
+
+    // HEVC IDR_N_LP (NAL 20) vs TRAIL_R (NAL 1)
+    const std::vector<uint8_t> hevcIdrNLp{0x00,0x00,0x00,0x01,0x28,0x01,0xAF};
+    const std::vector<uint8_t> hevcTrail{0x00,0x00,0x00,0x01,0x02,0x01,0xD0};
+    require(containsAnnexBIdr(hevcIdrNLp.data(),hevcIdrNLp.size(),true),
+            "HEVC IDR_N_LP (NAL 20) detected");
+    require(!containsAnnexBIdr(hevcTrail.data(),hevcTrail.size(),true),
+            "HEVC non-IDR TRAIL_R is not reported as IDR");
+
+    // HEVC missing VPS, SPS, or PPS returns empty
+    const std::vector<uint8_t> hevcNoVps{
+        0x00,0x00,0x00,0x01, 0x42,0x01,0x01,0x01,
+        0x00,0x00,0x00,0x01, 0x44,0x01,0xC0,0xF2
+    };
+    const std::vector<uint8_t> hevcNoSps{
+        0x00,0x00,0x00,0x01, 0x40,0x01,0x0C,0x01,
+        0x00,0x00,0x00,0x01, 0x44,0x01,0xC0,0xF2
+    };
+    const std::vector<uint8_t> hevcNoPps{
+        0x00,0x00,0x00,0x01, 0x40,0x01,0x0C,0x01,
+        0x00,0x00,0x00,0x01, 0x42,0x01,0x01,0x01
+    };
+    require(extractAnnexBParameterSets(hevcNoVps.data(),hevcNoVps.size(),true).empty(),
+            "HEVC without VPS returns empty");
+    require(extractAnnexBParameterSets(hevcNoSps.data(),hevcNoSps.size(),true).empty(),
+            "HEVC without SPS returns empty");
+    require(extractAnnexBParameterSets(hevcNoPps.data(),hevcNoPps.size(),true).empty(),
+            "HEVC without PPS returns empty");
+    std::cout<<"PASS Annex-B parameter sets: H.264 3/4-byte, HEVC VPS/SPS/PPS, missing-set rejection, IDR detection\n";
+}
+
 int wmain(int argc,wchar_t** argv){try{
     using namespace veyra;
+    annexBParameterSetsContracts();
+    gpuAdapterFilterContracts();
     outputRateContracts();
     startupFullscreenContracts();
     if (argc > 1) loginStartupContracts(argv[1]);
@@ -291,7 +429,7 @@ int wmain(int argc,wchar_t** argv){try{
         for(int i=0;i<9;++i)history.sample(s);
         require(history.overloaded&&!history.inputLimited,"actual output deficit remains visible");
         s.applied.multiplier=1;s.fgBudgetLimited=true;
-        require(std::wstring(history.rateStatus(s))!=L"补帧调度降档","disabled FG cannot report FG throttling");
+        require(std::wstring(history.rateStatus(s))!=L"Frame generation stepped down","disabled FG cannot report FG throttling");
         for(int i=1;i<8;++i){s.metrics.flow.reset.epoch=i*10;history.sample(s);}
         require(history.resetSamples>=3,"continuous reset storm is identified separately");
         s.applied.revision=2;history.sample(s);require(!history.overloaded&&!history.inputLimited&&!history.resetSamples,"revision invalidates stale warnings");
@@ -372,6 +510,21 @@ int wmain(int argc,wchar_t** argv){try{
         const auto virtualRestored=store.load();
         require(virtualRestored.audioMode==source::kCaptureAudioVirtualSpeaker&&virtualRestored.audioPath==virtualSpeaker.audioPath,
                 "virtual speaker transport and endpoint survive reopening preferences");
+        auto surround=p;
+        surround.videoPath=L"pci#ven_1461&dev_0054&subsys_57301461";
+        surround.audioMode=source::kCaptureAudioGc573Lpcm;
+        surround.audioPath.clear();
+        require(store.save(surround),"save GC573 HDMI LPCM input");
+        const auto surroundRestored=store.load();
+        require(surroundRestored.audioMode==surround.audioMode&&surroundRestored.videoPath==surround.videoPath&&surroundRestored.audioPath.empty(),
+                "GC573 HDMI LPCM stays selected on the video device after reopening preferences");
+        for (const unsigned channels : {6u,8u}) {
+            surround.audioMode=source::kCaptureAudioFromVideoDevice;
+            surround.audioChannels=channels;
+            require(store.save(surround)&&store.load().audioChannels==channels,"explicit DirectShow PCM layout survives restart");
+        }
+        surround.audioMode=source::kCaptureAudioWasapi;
+        require(!store.save(surround),"shared WASAPI layout follows its Windows mix format");
         for(uint32_t connection:{1u,2u}){
             auto native=p;native.videoPath=source::decklink::inputConnectionPath(L"decklink-native:p:0000000000000123:0",connection);native.formatKey=L"decklink:auto";
             require(store.save(native),"save BMD explicit connection using existing preference format");
@@ -395,7 +548,7 @@ int wmain(int argc,wchar_t** argv){try{
         for(int version:{1,2}){
             std::wstring legacy=L"VEYRA_CAPTURE "+std::to_wstring(version)+L"\n\"video\" \"format\" -1 \"\" 0"+(version==2?L" 1":L"")+L"\n";
             {std::ofstream file(std::filesystem::path(argv[1])/"capture-preferences.v1",std::ios::binary|std::ios::trunc);file.write(reinterpret_cast<const char*>(legacy.data()),std::streamsize(legacy.size()*sizeof(wchar_t)));}
-            const auto old=store.load();require(old.videoPath==L"video"&&old.requestedFps==0&&old.formatHintDismissed==(version==2),"old capture preferences migrate without changing device rate");
+            const auto old=store.load();require(old.videoPath==L"video"&&old.requestedFps==0&&!old.audioChannels&&old.formatHintDismissed==(version==2),"old capture preferences migrate as automatic PCM");
         }
     }
     {
@@ -412,11 +565,11 @@ int wmain(int argc,wchar_t** argv){try{
         // window title again (it made the live window unrecognisable).
         const std::wstring encoded=L"capture2:005C005C003F005C0075007300620023007600690064005F003300340035006600:0:0:005C005C003F005C0061007500640069006F:0";
         require(ui::isCaptureCardSource(encoded)&&ui::isCaptureCardSource(L"capture:0:1:-1:0"),"capture connection strings detected");
-        require(ui::windowTitleForSource(encoded)==L"Veyra — 采集卡 · LIVE","capture2 connection string never becomes the window title");
-        require(ui::windowTitleForSource(L"capture:0:1:-1:0")==L"Veyra — 采集卡 · LIVE","legacy capture connection string never becomes the window title");
-        require(ui::windowTitleForSource(L"remoteplay:")==L"Veyra — PS5 Remote Play","remote play keeps its readable title");
-        require(ui::windowTitleForSource(L"D:\\media\\clip.mp4")==L"Veyra — clip.mp4","file title keeps the file name");
-        require(ui::windowTitleForSource(L"")==L"Veyra — 本地实验版","empty source restores the default title");
+        require(ui::windowTitleForSource(encoded)==L"Veyra - CodyKoInABox Edition — Capture card · LIVE","capture2 connection string never becomes the window title");
+        require(ui::windowTitleForSource(L"capture:0:1:-1:0")==L"Veyra - CodyKoInABox Edition — Capture card · LIVE","legacy capture connection string never becomes the window title");
+        require(ui::windowTitleForSource(L"remoteplay:")==L"Veyra - CodyKoInABox Edition — PS5 Remote Play","remote play keeps its readable title");
+        require(ui::windowTitleForSource(L"D:\\media\\clip.mp4")==L"Veyra - CodyKoInABox Edition — clip.mp4","file title keeps the file name");
+        require(ui::windowTitleForSource(L"")==L"Veyra - CodyKoInABox Edition (experimental)","empty source restores the default title");
         for(const auto& title:{ui::windowTitleForSource(encoded),ui::windowTitleForSource(L"capture:0:1:-1:0")})
             require(title.find(L"capture2:")==std::wstring::npos&&title.find(L"capture:")==std::wstring::npos&&title.find(L'\\')==std::wstring::npos&&title.size()<64,"exposed window title stays short and path free");
     }

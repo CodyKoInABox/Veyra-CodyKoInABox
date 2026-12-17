@@ -3,11 +3,14 @@ import QtQuick.Controls
 import QtQuick.Layouts
 Item {
     id: row
+    // Marker for Keyboard.js rowLabel(): controls take their accessible name
+    // from the row they sit in.
+    readonly property bool isRow: true
     property string label: ""
     property string hint: ""
     property color hintColor: Theme.t3
     property string value: ""
-    // Narrow panels with a wide control (导出 输出设置): the hint runs under the
+    // Narrow panels with a wide control: the hint runs under the
     // whole row instead of being squeezed beside the control.
     property bool hintBelow: false
     // Width left for the label and hint beside the control.

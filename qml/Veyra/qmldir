@@ -9,6 +9,11 @@ PlaylistWindow 1.0 PlaylistWindow.qml
 PlaybackRateButton 1.0 PlaybackRateButton.qml
 PlaybackRateDialog 1.0 PlaybackRateDialog.qml
 PerfDiagnosticsDialog 1.0 PerfDiagnosticsDialog.qml
+LiveDiagnosticsPanel 1.0 LiveDiagnosticsPanel.qml
+ForkNotice 1.0 ForkNotice.qml
+VersionComparePanel 1.0 VersionComparePanel.qml
+ImageQualityPanel 1.0 ImageQualityPanel.qml
+SlowMoDelayPanel 1.0 SlowMoDelayPanel.qml
 singleton Theme 1.0 Theme.qml
 VAccordion 1.0 VAccordion.qml
 VSubGroup 1.0 VSubGroup.qml
@@ -16,8 +21,12 @@ DialogHost 1.0 DialogHost.qml
 StreamHud 1.0 StreamHud.qml
 VBackdrop 1.0 VBackdrop.qml
 VAccentFill 1.0 VAccentFill.qml
+ClassicIntro 1.0 ClassicIntro.qml
+LightIntro 1.0 LightIntro.qml
 DuskIntro 1.0 DuskIntro.qml
 VButton 1.0 VButton.qml
+VFocusRing 1.0 VFocusRing.qml
+TabTrap 1.0 TabTrap.qml
 VCard 1.0 VCard.qml
 VDot 1.0 VDot.qml
 VEyebrow 1.0 VEyebrow.qml
@@ -37,7 +46,6 @@ VSwitch 1.0 VSwitch.qml
 VTag 1.0 VTag.qml
 Main 1.0 Main.qml
 VMenu 1.0 VMenu.qml
-PlayerAudioMenu 1.0 PlayerAudioMenu.qml
 VPage 1.0 VPage.qml
 VRise 1.0 VRise.qml
 CineBar 1.0 CineBar.qml
@@ -61,6 +69,9 @@ VSpinner 1.0 VSpinner.qml
 VEqBars 1.0 VEqBars.qml
 VTelemetryValue 1.0 VTelemetryValue.qml
 AnrDownloadRow 1.0 AnrDownloadRow.qml
+NrBlockEqMatrix 1.0 NrBlockEqMatrix.qml
+NrDepthEq 1.0 NrDepthEq.qml
+NrTuningWindow 1.0 NrTuningWindow.qml
 SponsorPanel 1.0 SponsorPanel.qml
 RotateButton 1.0 RotateButton.qml
 
@@ -72,7 +83,6 @@ ProPerfOrbs 1.0 ProPerfOrbs.qml
 ProStatusLight 1.0 ProStatusLight.qml
 ProStatusSummary 1.0 ProStatusSummary.qml
 ProAddLayerButton 1.0 ProAddLayerButton.qml
-ProAudioPanel 1.0 ProAudioPanel.qml
 ProDisplayPanel 1.0 ProDisplayPanel.qml
 
 # Dialog components
@@ -84,12 +94,16 @@ DialogNote 1.0 DialogNote.qml
 DialogTextField 1.0 DialogTextField.qml
 NetworkSourceDialog 1.0 NetworkSourceDialog.qml
 CaptureSourceDialog 1.0 CaptureSourceDialog.qml
+CaptureAutoAdaptPanel 1.0 CaptureAutoAdaptPanel.qml
+AutoTuneDialog 1.0 AutoTuneDialog.qml
 CaptureGuideDialog 1.0 CaptureGuideDialog.qml
 OnboardingGuide 1.0 OnboardingGuide.qml
 DynamicHudRow 1.0 DynamicHudRow.qml
 Ps5SourceDialog 1.0 Ps5SourceDialog.qml
 Ps5LoginPinDialog 1.0 Ps5LoginPinDialog.qml
 Ps5LoginPinField 1.0 Ps5LoginPinField.qml
+Ps5StopDialog 1.0 Ps5StopDialog.qml
+Ps5StreamStopButton 1.0 Ps5StreamStopButton.qml
 ControllerPanelWindow 1.0 ControllerPanelWindow.qml
 ControllerPanelButton 1.0 ControllerPanelButton.qml
 ControllerConnectionPage 1.0 ControllerConnectionPage.qml
@@ -107,8 +121,5 @@ ConsoleKeymapOverlay 1.0 ConsoleKeymapOverlay.qml
 PcSourceDialog 1.0 PcSourceDialog.qml
 XboxSourceDialog 1.0 XboxSourceDialog.qml
 ScreenSourceDialog 1.0 ScreenSourceDialog.qml
-SubtitleSettingsDialog 1.0 SubtitleSettingsDialog.qml
-LiveTranslationDialog 1.0 LiveTranslationDialog.qml
-AudioSettingsDialog 1.0 AudioSettingsDialog.qml
 SavePresetDialog 1.0 SavePresetDialog.qml
 ManagePresetsDialog 1.0 ManagePresetsDialog.qml

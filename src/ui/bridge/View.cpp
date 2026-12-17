@@ -1,6 +1,7 @@
 // QML bridge: View responsibilities.
 #include "../QmlPlayerBridge_p.h"
 #include "veyra/ui/MaskGeometry.h"
+#include "veyra/ui/RemotePlayResume.h"
 
 namespace veyra::ui {
 // --- NR protection regions drawn on the picture (#8) ------------------------
@@ -70,7 +71,7 @@ bool QmlPlayerBridge::editProtection(const std::function<bool(engine::ChainNode&
         else emitParameterChanged(&QmlPlayerBridge::protectionChanged,wasValid);
         return accepted;
     }
-    if(!hud)emit notice(tr("处理链中没有 NR 保护节点，未更改设置"), true);
+    if(!hud)emit notice(tr("The chain has no NR protection node; settings unchanged"), true);
     return false;
 }
 
@@ -84,13 +85,13 @@ bool QmlPlayerBridge::beginMaskDraw(bool hud,const QString& shape) {
         return true;
     }
     if (shape != QLatin1String("rect") && shape != QLatin1String("ellipse")) return false;
-    if (!i.snapshot.running || !i.videoWindow) { emit notice(tr("请先打开视频，再在画面上绘制保护区域"), true); return false; }
+    if (!i.snapshot.running || !i.videoWindow) { emit notice(tr("Open a video first, then draw protected areas on the picture"), true); return false; }
     bool space = false;
     const auto* node=i.chain.firstOf(maskNodeType(hud));
     if(hud&&(!node||hudProtect()!=int(engine::HudProtectMode::Regions)))return false;
     const auto parameters=node?node->protection:engine::ProtectionSettings{};
     for(const auto& q:parameters.regions)space|=q.empty();
-    if (!space) { emit notice(tr("最多 4 个保护区域，请先删除一个"), true); return false; }
+    if (!space) { emit notice(tr("At most 4 protected areas; delete one first"), true); return false; }
     endExclusionMove(false);
     if(hud)setExclusionOverlayVisible(true);
     i.protDraw = shape;i.protHud=hud;
@@ -137,7 +138,7 @@ bool QmlPlayerBridge::commitProtectionDraw(double x0, double y0, double x1, doub
                 if (!hud) node.enabled = node.protection.enabled = true;
                 return true;
             }
-        emit notice(tr("最多 4 个保护区域，请先删除一个"), true);
+        emit notice(tr("At most 4 protected areas; delete one first"), true);
         return false;
     },hud);
     veyra::log::info("ui-protection", std::format("{} accepted={} bounds={:.3f},{:.3f},{:.3f},{:.3f} hud={} source-normalized",
@@ -315,13 +316,14 @@ int QmlPlayerBridge::compareMode() const { return impl_->compareMode; }
 void QmlPlayerBridge::setCompareMode(int value) {
     if (value < 0 || value > 2 || impl_->compareMode == value) return;
     impl_->compareMode = value;
+    if (value != 0) impl_->lastCompareMode = value;
     if (!impl_->holdKeyDown) impl_->engine.comparison(value, impl_->compareBase, float(impl_->compareSplit));
     veyra::log::info("ui-compare", std::format("mode={} base={} split={:.3f}", value, impl_->compareBase, impl_->compareSplit));
     // Comparison shows real frames only (a generated frame has no original to set beside
     // it), so frame generation pauses while it is on. A field user left split compare on
-    // for 24 minutes and reported "补帧无效" (logs9, 2026-10-01): say so.
+    // for 24 minutes and reported "frame generation invalid" (logs9, 2026-10-01): say so.
     if (value != 0 && impl_->snapshot.running && impl_->snapshot.applied.multiplier > 1)
-        emit notice(tr("对比模式下补帧暂停（对比只能用真实帧），关闭对比后自动恢复"), false);
+        emit notice(tr("Frame generation pauses in compare mode (comparison can only use real frames) and resumes automatically when it is off"), false);
     emit compareChanged();
 }
 bool QmlPlayerBridge::compareBase() const { return impl_->compareBase; }
@@ -357,6 +359,88 @@ void QmlPlayerBridge::setAspectMode(int value) {
     if (!impl_->savePrefs()) veyra::log::warn("ui-prefs", "aspect mode not saved");
     applyAspect(true);
     emit compareChanged();
+}
+double QmlPlayerBridge::viewZoom() const { return double(impl_->engine.previewView().zoom); }
+void QmlPlayerBridge::setViewZoom(double value) {
+    if (!std::isfinite(value)) return;
+    auto view = impl_->engine.previewView();
+    const float next = float(std::clamp(value, 0.5, 4.0));
+    if (std::abs(view.zoom - next) < 1e-4f) return;
+    view.zoom = next;
+    impl_->engine.previewView(view);
+    updateMaskOverlay();
+    emit compareChanged();
+}
+double QmlPlayerBridge::viewPanX() const { return double(impl_->engine.previewView().centerX); }
+void QmlPlayerBridge::setViewPanX(double value) {
+    if (!std::isfinite(value)) return;
+    auto view = impl_->engine.previewView();
+    const float next = float(std::clamp(value, 0.0, 1.0));
+    if (std::abs(view.centerX - next) < 1e-4f) return;
+    view.centerX = next;
+    impl_->engine.previewView(view);
+    updateMaskOverlay();
+    emit compareChanged();
+}
+double QmlPlayerBridge::viewPanY() const { return double(impl_->engine.previewView().centerY); }
+void QmlPlayerBridge::setViewPanY(double value) {
+    if (!std::isfinite(value)) return;
+    auto view = impl_->engine.previewView();
+    const float next = float(std::clamp(value, 0.0, 1.0));
+    if (std::abs(view.centerY - next) < 1e-4f) return;
+    view.centerY = next;
+    impl_->engine.previewView(view);
+    updateMaskOverlay();
+    emit compareChanged();
+}
+void QmlPlayerBridge::resetPreviewView() {
+    auto view = impl_->engine.previewView();
+    view.zoom = 1.0f;
+    view.centerX = 0.5f;
+    view.centerY = 0.5f;
+    impl_->engine.previewView(view);
+    updateMaskOverlay();
+    emit compareChanged();
+}
+void QmlPlayerBridge::applyQuickCropPreset(const QString& id) {
+    if (id == QLatin1String("reset")) {
+        setAspectMode(0);
+        resetPreviewView();
+        return;
+    }
+    if (id == QLatin1String("overscan2")) {
+        setAspectMode(0);
+        auto view = impl_->engine.previewView();
+        view.zoom = 1.04f; view.centerX = 0.5f; view.centerY = 0.5f;
+        impl_->engine.previewView(view);
+        updateMaskOverlay();
+        emit compareChanged();
+        return;
+    }
+    if (id == QLatin1String("overscan5")) {
+        setAspectMode(0);
+        auto view = impl_->engine.previewView();
+        view.zoom = 1.10f; view.centerX = 0.5f; view.centerY = 0.5f;
+        impl_->engine.previewView(view);
+        updateMaskOverlay();
+        emit compareChanged();
+        return;
+    }
+    if (id == QLatin1String("fill16x9")) {
+        setAspectMode(2);
+        resetPreviewView();
+        return;
+    }
+    if (id == QLatin1String("fill21x9")) {
+        setAspectMode(6);
+        resetPreviewView();
+        return;
+    }
+    if (id == QLatin1String("fit4x3")) {
+        setAspectMode(5);
+        resetPreviewView();
+        return;
+    }
 }
 int QmlPlayerBridge::adaptivePreservation() const { return impl_->adaptivePreservation; }
 void QmlPlayerBridge::setAdaptivePreservation(int value) {
@@ -427,16 +511,16 @@ QString QmlPlayerBridge::exportSizeEstimate() const {
         const double progress = exportProgress();
         const QFileInfo partial(exportTarget() + QStringLiteral(".partial"));
         if (progress > 0.02 && partial.exists() && partial.size() > 0)
-            return tr("预计约 %1（按已写入 %2 推算）").arg(gb(partial.size() / progress)).arg(gb(double(partial.size())));
-        return tr("开始写入后按已写入量推算");
+            return tr("About %1 (estimated from %2 written)").arg(gb(partial.size() / progress)).arg(gb(double(partial.size())));
+        return tr("Estimated from what has been written once writing starts");
     }
     const double end = impl_->exportTrimEndSeconds > 0 ? impl_->exportTrimEndSeconds : impl_->snapshot.duration;
     const double seconds = std::max(0.0, end - impl_->exportTrimStartSeconds);
     if (seconds <= 0) return QString();
     if (impl_->exportBitrateMbps > 0)
-        return tr("约 %1（视频 %2 Mbps × %3，音轨另计）").arg(gb(impl_->exportBitrateMbps * 1e6 / 8.0 * seconds))
+        return tr("About %1 (video %2 Mbps × %3, audio extra)").arg(gb(impl_->exportBitrateMbps * 1e6 / 8.0 * seconds))
             .arg(impl_->exportBitrateMbps).arg(formatTime(seconds));
-    return tr("恒定质量：大小取决于画面，开始后按已写入量推算");
+    return tr("Constant quality: size depends on the picture; estimated from what has been written once started");
 }
 
 QVariantMap QmlPlayerBridge::lastSource() const {
@@ -448,27 +532,57 @@ QVariantMap QmlPlayerBridge::lastSource() const {
         if (!hasCaptureSession()) return {};
         saved[QStringLiteral("summary")] = captureSessionSummary();
     } else if (kind == QLatin1String("ps5")) {
-        saved[QStringLiteral("summary")] = tr("PS5 串流 · %1").arg(saved.value(QStringLiteral("label")).toString());
+        saved[QStringLiteral("summary")] = tr("PS5 streaming · %1").arg(saved.value(QStringLiteral("label")).toString());
     } else if (kind == QLatin1String("moonlight")) {
-        saved[QStringLiteral("summary")] = tr("PC 串流 · %1").arg(saved.value(QStringLiteral("label")).toString());
+        saved[QStringLiteral("summary")] = tr("PC streaming · %1").arg(saved.value(QStringLiteral("label")).toString());
     } else if (kind == QLatin1String("xbox")) {
-        saved[QStringLiteral("summary")] = tr("Xbox 串流 · %1").arg(saved.value(QStringLiteral("label")).toString());
+        saved[QStringLiteral("summary")] = tr("Xbox streaming · %1").arg(saved.value(QStringLiteral("label")).toString());
     } else if (kind == QLatin1String("screen")) {
-        saved[QStringLiteral("summary")] = tr("屏幕捕获 · %1").arg(saved.value(QStringLiteral("label")).toString());
+        saved[QStringLiteral("summary")] = tr("Screen capture · %1").arg(saved.value(QStringLiteral("label")).toString());
     } else if (hasCaptureSession()) {
         // Before this was recorded, only capture sessions were remembered.
         return QVariantMap{{"kind", "capture"}, {"summary", captureSessionSummary()}};
     } else return {};
     return saved;
 }
-void QmlPlayerBridge::rememberSource(const QString& kind, const QString& label) {
-    if(kind!=QLatin1String("file")){impl_->liveKind = kind;impl_->liveLabel = label;}
+bool QmlPlayerBridge::rememberSource(const QString& kind, const QString& label) {
+    const auto rememberLive = [&] { if (kind != QLatin1String("file")) { impl_->liveKind = kind; impl_->liveLabel = label; } };
+    const bool kindChanged = impl_->lastSourceMemoryKind != kind;
     QVariantMap value{{"kind", kind}, {"label", label}};
     if (kind == QLatin1String("screen")) value[QStringLiteral("screenKind")] = screenOptions().value(QStringLiteral("kind")).toInt();
-    if (impl_->prefs.value(QStringLiteral("lastSource")).toMap() == value) return;
-    impl_->prefs[QStringLiteral("lastSource")] = value;
-    if (!impl_->savePrefs()) veyra::log::warn("ui-prefs", "last source not saved");
-    emit preferencesChanged();
+    if (impl_->prefs.value(QStringLiteral("lastSource")).toMap() != value) {
+        const auto previous = impl_->prefs.value(QStringLiteral("lastSource"));
+        impl_->prefs[QStringLiteral("lastSource")] = value;
+        if (!impl_->savePrefs()) {
+            impl_->prefs[QStringLiteral("lastSource")] = previous;
+            veyra::log::warn("ui-prefs", "last source not saved");
+            return false;
+        }
+        emit preferencesChanged();
+    }
+    rememberLive();
+    impl_->lastSourceMemoryKind = kind;
+    if (kindChanged && !impl_->restoringSourcePreset && impl_->prefBool("sourcePresetMemory", false)) {
+        const auto savedMap = impl_->prefs.value(QStringLiteral("sourcePresets")).toMap();
+        const QString token = savedMap.value(kind).toString();
+        if (!token.isEmpty()) {
+            impl_->restoringSourcePreset = true;
+            if (token.startsWith(QLatin1String("scenario:"))) {
+                applyScenarioPreset(token.mid(9));
+            } else if (token.startsWith(QLatin1String("preset:"))) {
+                const auto name = wideOf(token.mid(7));
+                const auto& entries = impl_->facade.presets().entries();
+                for (size_t i = 0; i < entries.size(); ++i) {
+                    if (entries[i].name == name && entries[i].kind == impl_->chain.mode) {
+                        applyPresetIndex(int(i));
+                        break;
+                    }
+                }
+            }
+            impl_->restoringSourcePreset = false;
+        }
+    }
+    return true;
 }
 void QmlPlayerBridge::autoResumeLastSource(bool allowCapture) {
     if(!impl_->prefBool("autoResume",false)||impl_->openingSource||impl_->snapshot.running)return;
@@ -494,39 +608,20 @@ void QmlPlayerBridge::resumeSource(const QVariantMap& last, bool startupFullscre
     veyra::log::info("ui-resume-source", "kind=" + kind.toStdString());
     if(kind==QLatin1String("file")){
         const QString path=last.value(QStringLiteral("label")).toString();
-        if(!QFileInfo(path).isFile()){emit notice(tr("上次的视频文件不存在：%1").arg(path),true);return;}
+        if(!QFileInfo(path).isFile()){emit notice(tr("The previous video file does not exist: %1").arg(path),true);return;}
         openPath(path, startupFullscreen);return;
     }
     if (kind == QLatin1String("capture")) { resumeCaptureSession(startupFullscreen); return; }
     if (kind == QLatin1String("ps5")) {
-#ifdef VEYRA_ENABLE_REMOTEPLAY
-        ps5Load();
-        if (!ps5Connect(startupFullscreen)) emit notice(tr("没能继续上次的 PS5 串流：%1").arg(impl_->ps5Status), true);
-#else
-        emit notice(tr("此版本不含 PS5 串流"), true);
-#endif
+        emit notice(tr("This version does not include PS5 streaming"), true);
         return;
     }
     if (kind == QLatin1String("xbox")) {
-#ifdef VEYRA_ENABLE_XBOX
-        if (!impl_->xbox || !impl_->xbox->resumeLast(startupFullscreen)) {
-            emit notice(tr("没能继续上次的 Xbox 串流，请在 Xbox 串流窗口里重新选择"), true);
-            emit navigate(QStringLiteral("xbox"));
-        }
-#else
-        emit notice(tr("此版本不含 Xbox 串流"), true);
-#endif
+        emit notice(tr("This version does not include Xbox streaming"), true);
         return;
     }
     if (kind == QLatin1String("moonlight")) {
-#ifdef VEYRA_ENABLE_MOONLIGHT
-        if (!impl_->moonlight || !impl_->moonlight->resumeLast(startupFullscreen)) {
-            emit notice(tr("没能继续上次的 PC 串流，请在 PC 串流窗口里重新选择"), true);
-            emit navigate(QStringLiteral("moonlight"));
-        }
-#else
-        emit notice(tr("此版本不含 PC 串流"), true);
-#endif
+        emit notice(tr("This version does not include PC streaming"), true);
         return;
     }
     if (kind == QLatin1String("screen")) {
@@ -542,11 +637,11 @@ void QmlPlayerBridge::resumeSource(const QVariantMap& last, bool startupFullscre
                 return;
             }
         }
-        emit notice(tr("上次的捕获目标「%1」已不在，请重新选择").arg(label), true);
+        emit notice(tr("The last capture target \"%1\" is gone; choose again").arg(label), true);
         emit navigate(QStringLiteral("screen"));
         return;
     }
-    emit notice(tr("还没有可以继续的片源"), true);
+    emit notice(tr("No source to continue yet"), true);
 }
 
 bool QmlPlayerBridge::resetNrLayer(int index) {
@@ -554,12 +649,14 @@ bool QmlPlayerBridge::resetNrLayer(int index) {
     if (c.mode != engine::ChainMode::List || index < 0 || index >= int(c.nodeCount) ||
         c.nodes[size_t(index)].type != engine::EffectType::NrEnhance) return false;
     auto& node = c.nodes[size_t(index)];
+    if(node.nr.residualStack)return setNrLayerParameter(index,"resetStack",1);
     const auto before = node;
     const engine::NrLayerSettings defaults;
     // The model and residual parameters, the size and the temporal option go
     // back to their defaults; the shared runtime and the on/off state stay.
     node.nr.model = defaults.model; node.nr.residual = defaults.residual;
     node.nr.temporal = defaults.temporal; node.nr.sizePolicy = defaults.sizePolicy;
+    node.nr.stackStrength=defaults.stackStrength;node.nr.stackLimit=defaults.stackLimit;node.nr.stackDetail=defaults.stackDetail;
     if (node == before) return true;
     if (!impl_->revalidate(true)) {
         const auto error = impl_->validation.message; node = before; impl_->revalidate();
@@ -573,6 +670,10 @@ QVariantList QmlPlayerBridge::frameTimes() const {
     QVariantList out;
     for (const double v : impl_->frameTimes) out << v;
     return out;
+}
+
+bool QmlPlayerBridge::hdrOutputActive() const {
+    return impl_->snapshot.running && (impl_->snapshot.hdrOutput || impl_->snapshot.videoHdrActive);
 }
 
 

@@ -9,7 +9,7 @@
 
 namespace veyra::engine {
 // Engine status while a stall is being reported (the bridge raises it once).
-inline constexpr wchar_t kEngineHangStatus[] = L"画面引擎无响应，已记录诊断信息；如画面未恢复，请关闭软件后重新打开";
+inline constexpr wchar_t kEngineHangStatus[] = L"The picture engine stopped responding; diagnostics were recorded. If the picture does not recover, close and reopen Veyra.";
 // Field logs(15), 2026-10-10: the engine owner thread stopped without a single
 // log line while capture, audio and the interface kept running, and closing the
 // app then waited for that thread forever. The watchdog notices an owner thread
@@ -33,6 +33,16 @@ public:
     void beat();
     // Owner thread, when it leaves the playback loop.
     void disarm();
+    // Temporarily extend the report threshold during cold GPU shader/PTX JIT
+    // compilation (e.g. RTX 50-series first-run nvngx_vsr.dll takes 14-16 s).
+    void setReportThresholdMs(uint64_t ms);
+    struct ScopedGrace {
+        EngineWatchdog* watchdog = nullptr;
+        ScopedGrace(EngineWatchdog* wd, uint64_t thresholdMs, const char* label = nullptr);
+        ~ScopedGrace();
+        ScopedGrace(const ScopedGrace&) = delete;
+        ScopedGrace& operator=(const ScopedGrace&) = delete;
+    };
     // Last completed loop stage (string literals only), written by CpuStallTrace.
     std::atomic<const char*>* stage();
     // A reported stall is still in progress.

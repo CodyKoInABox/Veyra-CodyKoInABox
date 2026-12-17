@@ -10,14 +10,48 @@ Window {
     required property Window owner
     required property var playlist
     required property bool hasRecentFiles
+    property string toggleShortcut: "Ctrl+P"
+    property bool pinned: false
+    property int savedWidth: 500
+    property int savedHeight: 600
+    property string searchQuery: ""
+    signal pinnedToggled(bool on)
+    signal sizeSaved(int w, int h)
     signal addFiles()
     signal addFolder()
     signal clearRecentFiles()
     transientParent: owner
-    flags: Qt.Tool | Qt.FramelessWindowHint
+    flags: Qt.Tool | Qt.FramelessWindowHint | (pinned ? Qt.WindowStaysOnTopHint : 0)
+    onPinnedChanged: if (visible) Qt.callLater(function() { if (visible) { show(); raise() } })
     color: "transparent"
-    width: 500; height: 600
+    width: Math.max(minimumWidth, Math.min(1600, savedWidth))
+    height: Math.max(minimumHeight, Math.min(1400, savedHeight))
     minimumWidth: 420; minimumHeight: 320
+    property int lastSavedW: Math.max(minimumWidth, Math.min(1600, savedWidth))
+    property int lastSavedH: Math.max(minimumHeight, Math.min(1400, savedHeight))
+    onSavedWidthChanged: lastSavedW = Math.max(minimumWidth, Math.min(1600, savedWidth))
+    onSavedHeightChanged: lastSavedH = Math.max(minimumHeight, Math.min(1400, savedHeight))
+    Timer {
+        id: sizeSaveTimer
+        interval: 400
+        onTriggered: if (win.visible) {
+            const w = Math.round(win.width), h = Math.round(win.height)
+            win.lastSavedW = w; win.lastSavedH = h
+            win.sizeSaved(w, h)
+        }
+    }
+    function flushPendingSizeSave() {
+        const wasPending = sizeSaveTimer.running
+        sizeSaveTimer.stop()
+        const w = Math.round(width), h = Math.round(height)
+        if (wasPending || (positioned && (w !== lastSavedW || h !== lastSavedH))) {
+            lastSavedW = w; lastSavedH = h
+            sizeSaved(w, h)
+        }
+    }
+    onWidthChanged: if (positioned && visible) sizeSaveTimer.restart()
+    onHeightChanged: if (positioned && visible) sizeSaveTimer.restart()
+    readonly property var repeatLabels: [qsTr("Play in order"), qsTr("Repeat all"), qsTr("Repeat one"), qsTr("Shuffle")]
     property bool positioned: false
     property string selectedPath: ""
     property string dragPath: ""
@@ -25,10 +59,10 @@ Window {
     property bool dragging: false
     property string failure: ""
     readonly property var sortOptions: [
-        { id: "0", label: qsTr("手动顺序") },
-        { id: "1", label: qsTr("名称 A → Z") }, { id: "2", label: qsTr("名称 Z → A") },
-        { id: "3", label: qsTr("修改时间：新 → 旧") }, { id: "4", label: qsTr("修改时间：旧 → 新") },
-        { id: "5", label: qsTr("文件大小：大 → 小") }, { id: "6", label: qsTr("文件大小：小 → 大") }
+        { id: "0", label: qsTr("Custom order") },
+        { id: "1", label: qsTr("Name A → Z") }, { id: "2", label: qsTr("Name Z → A") },
+        { id: "3", label: qsTr("Modified: newest first") }, { id: "4", label: qsTr("Modified: oldest first") },
+        { id: "5", label: qsTr("Size: largest first") }, { id: "6", label: qsTr("Size: smallest first") }
     ]
     function open() {
         if (!positioned) {
@@ -59,8 +93,13 @@ Window {
         }
         dragging = false; dragPath = ""
     }
-    onClosing: event => { event.accepted = false; hide() }
+    onClosing: event => {
+        flushPendingSizeSave()
+        event.accepted = false
+        hide()
+    }
     onVisibleChanged: if (!visible) {
+        flushPendingSizeSave()
         finishDrag(false)
         clearHistoryConfirm.close()
     }
@@ -73,26 +112,94 @@ Window {
         function onClosing(event) { win.hide() }
     }
     Timer { id: errorTimer; interval: 6000; onTriggered: win.failure = "" }
+    function matchesShortcut(event, seq) {
+        if (!seq || seq.length === 0) return false
+        const parts = seq.split("+").map(p => p.trim()).filter(p => p.length > 0)
+        if (parts.length === 0) return false
+        let wantMods = 0
+        let keyPart = ""
+        for (let i = 0; i < parts.length; ++i) {
+            const u = parts[i].toLowerCase()
+            if (u === "ctrl" || u === "control") wantMods |= Qt.ControlModifier
+            else if (u === "shift") wantMods |= Qt.ShiftModifier
+            else if (u === "alt") wantMods |= Qt.AltModifier
+            else if (u === "meta") wantMods |= Qt.MetaModifier
+            else keyPart = parts[i]
+        }
+        if (keyPart.length === 0) return false
+        const gotMods = event.modifiers & (Qt.ControlModifier | Qt.ShiftModifier | Qt.AltModifier | Qt.MetaModifier)
+        if (gotMods !== wantMods) return false
+        if (keyPart.length === 1) {
+            const code = keyPart.toUpperCase().charCodeAt(0)
+            return event.key === code
+        }
+        const fMatch = /^F(\d{1,2})$/i.exec(keyPart)
+        if (fMatch) {
+            const n = Number(fMatch[1])
+            return n >= 1 && n <= 35 && event.key === (Qt.Key_F1 + n - 1)
+        }
+        const kl = keyPart.toLowerCase()
+        if (kl === "space") return event.key === Qt.Key_Space
+        if (kl === "tab") return event.key === Qt.Key_Tab
+        if (kl === "esc" || kl === "escape") return event.key === Qt.Key_Escape
+        if (kl === "pgup" || kl === "pageup") return event.key === Qt.Key_PageUp
+        if (kl === "pgdown" || kl === "pagedown") return event.key === Qt.Key_PageDown
+        return false
+    }
     // Window.active also includes an owned activation group and can stay true
     // while hidden. Handle these keys only along this window's actual focus
-    // path; ShortcutOverride keeps the owner's fullscreen Escape out of it.
+    // path; ShortcutOverride keeps the owner's fullscreen Escape and toggle
+    // shortcut out of it (avoiding Qt transientParent Shortcut ambiguity).
     FocusScope {
         anchors.fill: parent
         focus: true
+        Shortcut {
+            objectName: "playlist-toggle-shortcut"
+            context: Qt.WindowShortcut
+            sequence: win.toggleShortcut
+            autoRepeat: false
+            enabled: false
+            onActivated: win.hide()
+        }
         Keys.onShortcutOverride: event => {
-            if (win.visible && (event.key === Qt.Key_Escape || event.key === Qt.Key_Delete ||
-                                event.key === Qt.Key_Return || event.key === Qt.Key_Enter))
+            if (!win.visible) return
+            if (event.key === Qt.Key_Escape || event.key === Qt.Key_Delete ||
+                event.key === Qt.Key_Return || event.key === Qt.Key_Enter ||
+                event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
+                event.accepted = true
+                return
+            }
+            const hasMod = (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) !== 0
+            const isFnKey = event.key >= Qt.Key_F1 && event.key <= Qt.Key_F35
+            if ((!searchField.activeFocus || hasMod || isFnKey) && win.matchesShortcut(event, win.toggleShortcut))
                 event.accepted = true
         }
         Keys.onPressed: event => {
             if (!win.visible) return
+            const hasMod = (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) !== 0
+            const isFnKey = event.key >= Qt.Key_F1 && event.key <= Qt.Key_F35
+            if ((!searchField.activeFocus || hasMod || isFnKey) && win.matchesShortcut(event, win.toggleShortcut)) {
+                if (!event.isAutoRepeat) win.hide()
+                event.accepted = true
+                return
+            }
             if (event.key === Qt.Key_Escape) {
                 if (clearHistoryConfirm.shown) clearHistoryConfirm.close()
+                else if (win.searchQuery.length > 0) win.searchQuery = ""
                 else win.hide()
             } else if (event.key === Qt.Key_Delete) {
-                if (!clearHistoryConfirm.shown) win.removeSelected()
+                if (!clearHistoryConfirm.shown && !searchField.activeFocus) win.removeSelected()
             } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
                 if (!clearHistoryConfirm.shown) win.playlist.play(win.playlist.indexOfPath(win.selectedPath))
+            } else if (event.key === Qt.Key_Up || event.key === Qt.Key_Down) {
+                if (win.playlist.count > 0) {
+                    const cur = win.playlist.indexOfPath(win.selectedPath)
+                    const next = event.key === Qt.Key_Down
+                        ? (cur < 0 ? 0 : Math.min(win.playlist.count - 1, cur + 1))
+                        : (cur <= 0 ? 0 : cur - 1)
+                    win.selectedPath = win.playlist.pathAt(next)
+                    list.positionViewAtIndex(next, ListView.Contain)
+                }
             } else return
             event.accepted = true
         }
@@ -102,10 +209,10 @@ Window {
         color: Theme.dialog
         border.width: 1; border.color: Theme.stroke2
         ColumnLayout {
-            anchors.fill: parent; anchors.margins: 14
-            spacing: 10
+            anchors.fill: parent; anchors.margins: 12
+            spacing: 7
             Item {
-                Layout.fillWidth: true; implicitHeight: 34
+                Layout.fillWidth: true; implicitHeight: 32
                 MouseArea {
                     objectName: "playlist-title-drag"
                     anchors.fill: parent
@@ -115,28 +222,36 @@ Window {
                     anchors.fill: parent; spacing: 8
                     VIcon { name: "list"; size: 19; color: Theme.accent }
                     Text {
-                        text: qsTr("播放列表")
+                        text: qsTr("Playlist")
                         font.family: Theme.fontUi; font.pixelSize: 16; font.weight: Font.DemiBold
                         color: Theme.t1
                     }
-                    Text { text: qsTr("%1 项").arg(win.playlist.count); font.pixelSize: 11; color: Theme.t3 }
+                    Text { text: qsTr("%1 items").arg(win.playlist.count); font.pixelSize: 11; color: Theme.t3 }
                     Item { Layout.fillWidth: true }
                     VButton {
+                        objectName: "playlist-pin"
+                        text: win.pinned ? qsTr("Pinned") : qsTr("Pin")
+                        primary: win.pinned
+                        ghost: !win.pinned
+                        tip: qsTr("Keep the playlist window always on top")
+                        onClicked: win.pinnedToggled(!win.pinned)
+                    }
+                    VButton {
                         objectName: "playlist-close"
-                        icon: true; iconName: "x"; ghost: true; tip: qsTr("关闭窗口")
+                        icon: true; iconName: "x"; ghost: true; tip: qsTr("Close window")
                         onClicked: win.hide()
                     }
                 }
             }
             RowLayout {
                 Layout.fillWidth: true; spacing: 8
-                VButton { objectName: "playlist-add-folder"; text: qsTr("导入文件夹"); iconName: "folder"; primary: true; onClicked: win.addFolder() }
-                VButton { objectName: "playlist-add-files"; text: qsTr("添加文件"); iconName: "plus"; onClicked: win.addFiles() }
+                VButton { objectName: "playlist-add-folder"; text: qsTr("Import folder"); iconName: "folder"; primary: true; onClicked: win.addFolder() }
+                VButton { objectName: "playlist-add-files"; text: qsTr("Add files"); iconName: "plus"; onClicked: win.addFiles() }
                 Item { Layout.fillWidth: true }
                 VButton {
                     objectName: "playlist-clear"
-                    text: qsTr("清空"); ghost: true; enabled: win.playlist.count > 0 || win.playlist.busy
-                    tip: qsTr("仅清空列表，不删除硬盘文件")
+                    text: qsTr("Clear"); ghost: true; enabled: win.playlist.count > 0 || win.playlist.busy
+                    tip: qsTr("Clear playlist; keep files on disk")
                     onClicked: { win.playlist.clear(); win.selectedPath = ""; win.finishDrag(false) }
                 }
             }
@@ -145,30 +260,49 @@ Window {
                 VSelect {
                     objectName: "playlist-sort"
                     Layout.fillWidth: true
-                    title: qsTr("排序")
+                    title: qsTr("Sort")
                     options: win.sortOptions
                     value: win.sortOptions[win.playlist.sortMode].label
                     enabled: !win.dragging
                     onPicked: id => win.playlist.sortBy(Number(id))
                 }
-                VButton { objectName: "playlist-previous"; icon: true; iconName: "left"; tip: qsTr("上一项"); enabled: win.playlist.count > 0; onClicked: win.playlist.previous() }
-                VButton { objectName: "playlist-next"; icon: true; iconName: "right"; tip: qsTr("下一项"); enabled: win.playlist.count > 0; onClicked: win.playlist.next() }
+                VButton { objectName: "playlist-previous"; icon: true; iconName: "left"; tip: qsTr("Previous item"); enabled: win.playlist.count > 0; onClicked: win.playlist.previous() }
+                VButton { objectName: "playlist-next"; icon: true; iconName: "right"; tip: qsTr("Next item"); enabled: win.playlist.count > 0; onClicked: win.playlist.next() }
                 VButton {
                     objectName: "playlist-locate"
-                    icon: true; iconName: "play"; tip: qsTr("定位正在播放的文件")
+                    icon: true; iconName: "play"; tip: qsTr("Show current file")
                     enabled: win.playlist.currentIndex >= 0
                     onClicked: list.positionViewAtIndex(win.playlist.currentIndex, ListView.Contain)
                 }
             }
+            RowLayout {
+                Layout.fillWidth: true; spacing: 6
+                visible: win.playlist.count > 0 || win.searchQuery.length > 0
+                DialogTextField {
+                    id: searchField
+                    objectName: "playlist-search"
+                    Layout.fillWidth: true
+                    implicitHeight: 26
+                    placeholder: qsTr("Search files in playlist…")
+                    text: win.searchQuery
+                    onTyped: value => win.searchQuery = value
+                    onEdited: value => win.searchQuery = value
+                }
+                VButton {
+                    visible: win.searchQuery.length > 0
+                    icon: true; ghost: true; iconName: "x"; tip: qsTr("Clear search")
+                    onClicked: win.searchQuery = ""
+                }
+            }
             Item {
-                Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 80
+                Layout.fillWidth: true; Layout.fillHeight: true; Layout.minimumHeight: 40
                 ListView {
                     id: list
                     objectName: "playlist-list"
                     anchors.fill: parent; clip: true; spacing: 4
                     model: win.playlist
                     boundsBehavior: Flickable.StopAtBounds
-                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                    ScrollBar.vertical: VScrollBar { }
                     delegate: Rectangle {
                         id: row
                         required property int index
@@ -179,8 +313,11 @@ Window {
                         required property bool entryNetwork
                         required property bool entryCurrent
                         required property string entryState
+                        readonly property bool matchesQuery: win.searchQuery.trim().length === 0
+                            || entryName.toLowerCase().indexOf(win.searchQuery.trim().toLowerCase()) >= 0
                         objectName: "playlist-row-" + index
-                        width: list.width - 10; height: 64; radius: 9
+                        visible: matchesQuery
+                        width: list.width - 10; height: matchesQuery ? 64 : 0; radius: 9
                         color: win.selectedPath === entryPath ? Theme.card3 : entryCurrent ? Theme.accentSoft : rowMouse.containsMouse ? Theme.card2 : "transparent"
                         border.width: 1
                         border.color: win.dragging && win.dragPath === entryPath ? Theme.accent : "transparent"
@@ -232,13 +369,13 @@ Window {
                                     visible: row.entryCurrent
                                     text: {
                                         switch (row.entryState) {
-                                        case "playing": return qsTr("正在播放")
-                                        case "paused": return qsTr("已暂停")
-                                        case "opening": return qsTr("正在打开")
-                                        case "image": return qsTr("正在查看")
-                                        case "ended": return qsTr("已播完")
-                                        case "failed": return qsTr("播放失败")
-                                        default: return qsTr("已停止")
+                                        case "playing": return qsTr("Playing")
+                                        case "paused": return qsTr("Paused")
+                                        case "opening": return qsTr("Opening")
+                                        case "image": return qsTr("Viewing")
+                                        case "ended": return qsTr("Finished")
+                                        case "failed": return qsTr("Playback failed")
+                                        default: return qsTr("Stopped")
                                         }
                                     }
                                     color: row.entryState === "failed" ? Theme.err : Theme.accent
@@ -257,7 +394,7 @@ Window {
                         VButton {
                             objectName: "playlist-remove-" + row.index
                             anchors.right: parent.right; anchors.rightMargin: 4; anchors.verticalCenter: parent.verticalCenter
-                            icon: true; ghost: true; iconName: "x"; tip: qsTr("从列表移除，不删除文件")
+                            icon: true; ghost: true; iconName: "x"; tip: qsTr("Remove from playlist; keep file")
                             onClicked: win.playlist.remove(row.index)
                         }
                     }
@@ -265,7 +402,7 @@ Window {
                 Text {
                     anchors.centerIn: parent; width: parent.width - 32
                     visible: win.playlist.count === 0
-                    text: win.playlist.busy ? qsTr("正在扫描文件夹…") : qsTr("导入文件夹，或将文件 / 文件夹拖到这里\n支持子文件夹 · 双击播放 · 拖动左侧手柄调整顺序")
+                    text: win.playlist.busy ? qsTr("Scanning folders…") : qsTr("Import a folder, or drop files / folders here\nIncludes subfolders · Double-click to play · Drag the left handle to reorder")
                     color: Theme.t3; wrapMode: Text.WordWrap; horizontalAlignment: Text.AlignHCenter
                     font.family: Theme.fontUi; font.pixelSize: 12; lineHeight: 1.5
                 }
@@ -283,9 +420,17 @@ Window {
             }
             RowLayout {
                 Layout.fillWidth: true; spacing: 8
-                Text { text: qsTr("播完后播放下一项"); color: Theme.t2; font.pixelSize: 11 }
+                Text { text: qsTr("Play next when finished"); color: Theme.t2; font.pixelSize: 11 }
                 VSwitch { objectName: "playlist-auto-advance"; checked: win.playlist.autoAdvance; onToggled: checked => win.playlist.autoAdvance = checked }
                 Item { Layout.fillWidth: true }
+                VButton {
+                    objectName: "playlist-repeat"
+                    ghost: true
+                    enabled: win.playlist.autoAdvance
+                    text: win.repeatLabels[win.playlist.repeatMode || 0] || win.repeatLabels[0]
+                    tip: qsTr("Click to cycle: Play in Order / Repeat All / Repeat One / Shuffle")
+                    onClicked: win.playlist.repeatMode = ((win.playlist.repeatMode || 0) + 1) % 4
+                }
             }
             RowLayout {
                 Layout.fillWidth: true; spacing: 8
@@ -293,13 +438,13 @@ Window {
                     objectName: "playlist-status"
                     Layout.fillWidth: true
                     Layout.minimumWidth: 0
-                    text: win.failure || win.playlist.status || qsTr("拖入只追加列表，不打断当前播放")
+                    text: win.failure || win.playlist.status || qsTr("Drops append without interrupting playback")
                     color: win.failure ? Theme.err : Theme.t3; elide: Text.ElideRight; font.pixelSize: 10
                 }
                 VButton {
                     id: clearHistory
                     objectName: "playlist-clear-history"
-                    text: qsTr("清空历史")
+                    text: qsTr("Clear history")
                     iconName: "trash"
                     ghost: true
                     enabled: win.hasRecentFiles
@@ -322,7 +467,7 @@ Window {
             anchors.fill: parent; anchors.margins: 2; radius: Theme.rWindow
             visible: filesDrop.containsDrag; color: Theme.accentSoft
             border.width: 2; border.color: Theme.accent
-            Text { anchors.centerIn: parent; text: qsTr("松开以追加到播放列表"); color: Theme.t1; font.pixelSize: 16 }
+            Text { anchors.centerIn: parent; text: qsTr("Drop to append to playlist"); color: Theme.t1; font.pixelSize: 16 }
         }
     }
     Repeater {
@@ -353,7 +498,7 @@ Window {
         id: clearHistoryConfirm
         objectName: "playlist-clear-history-confirm"
         glyph: "trash"
-        title: qsTr("清空最近播放记录？")
+        title: qsTr("Clear recent playback history?")
         acceptText: clearHistory.text
         acceptEnabled: win.hasRecentFiles
         onAccepted: win.clearRecentFiles()

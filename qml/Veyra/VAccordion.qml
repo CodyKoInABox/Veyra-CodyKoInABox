@@ -5,11 +5,12 @@
 // rotates 90 degrees when open, and the body animates its height rather than
 // appearing instantly.
 //
-// `groups` renders the design's nested collapsible sub-panels (模型参数 6 项,
-// 增强变化量 5 项, 实验 2 项), each with an item count on the right.
+// `groups` renders the design's nested collapsible sub-panels (6 model parameters,
+// Reinforcement variation 5 items, experiment 2 items), each with an item count on the right.
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "Keyboard.js" as K
 
 Rectangle {
     id: acc
@@ -27,7 +28,7 @@ Rectangle {
     property var groups: []
     signal toggled(bool on)
     signal headerClicked()
-    // A brief accent pulse on the border: "here it is" after 处理顺序 locates a card.
+    // A brief accent pulse on the border: "here it is" after processing locates a card.
     function flash() { flashAnim.restart() }
     property real flashLevel: 0
     SequentialAnimation {
@@ -89,7 +90,7 @@ Rectangle {
 
     readonly property int headerHeight: Math.max(compactHeader ? 42 : 48, headerText.implicitHeight + 10)
     // Space between the header's hairline and the first body row: a body that
-    // starts with buttons or text (NR 层's 复制此层 row) sat on the line itself
+    // starts with buttons or text (NR layer's row) sat on the line itself
     // (field report 2026-10-05).
     readonly property int bodyTopGap: 8
     implicitHeight: headerHeight + (open ? body.implicitHeight + bodyTopGap + body.Layout.bottomMargin : 0)
@@ -195,6 +196,17 @@ Rectangle {
                 }
             }
 
+            // Keyboard and screen readers: Tab reaches the header, Space/Enter
+            // open or close the card; Narrator reads the title and open state.
+            function toggle() { acc.open = !acc.open; acc.headerClicked() }
+            activeFocusOnTab: true
+            Accessible.role: Accessible.Button
+            Accessible.name: acc.title
+            Accessible.description: acc.summary
+            Accessible.onPressAction: header.toggle()
+            Keys.onShortcutOverride: event => event.accepted = K.isActivateKey(event)
+            Keys.onPressed: event => K.activate(event, () => header.toggle())
+            VFocusRing { anchors.margins: 1; radius: 9 }
             HoverHandler { cursorShape: Qt.PointingHandCursor }
             TapHandler { onTapped: point => {
                 for (const tools of [leadingTools, headerTools]) {
@@ -202,7 +214,7 @@ Rectangle {
                     if (tools.visible && p.x >= 0 && p.x <= tools.width
                             && p.y >= 0 && p.y <= tools.height) return
                 }
-                acc.open = !acc.open; acc.headerClicked()
+                header.toggle()
             } }
         }
 

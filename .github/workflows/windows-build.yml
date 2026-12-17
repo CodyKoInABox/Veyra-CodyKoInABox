@@ -1,7 +1,8 @@
 name: Windows build (reproducible)
 
-# Builds veyra_qml_ui.exe and the virtual camera on a clean GitHub-hosted
-# runner. Every dependency is fetched from its upstream source at a pinned
+# Builds veyra_qml_ui.exe on a clean GitHub-hosted
+# runner, then builds and runs the unit tests that the player target does not
+# compile. Every dependency is fetched from its upstream source at a pinned
 # commit (see scripts/ci/fetch-sdks.ps1); FFmpeg 9.0.2 is built from source by
 # vcpkg at this repository's builtin-baseline with scripts/ffmpeg/*.patch.
 # Outputs: a portable zip without proprietary runtime DLLs, SHA256SUMS and,
@@ -19,10 +20,28 @@ on:
     paths:
       - '.github/workflows/windows-build.yml'
       - 'scripts/ci/**'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'src/**'
+      - 'include/**'
+      - 'apps/**'
+      - 'qml/**'
+      - 'tests/**'
+      - 'shaders/**'
+      - 'third_party/**'
   pull_request:
     paths:
       - '.github/workflows/windows-build.yml'
       - 'scripts/ci/**'
+      - 'CMakeLists.txt'
+      - 'cmake/**'
+      - 'src/**'
+      - 'include/**'
+      - 'apps/**'
+      - 'qml/**'
+      - 'tests/**'
+      - 'shaders/**'
+      - 'third_party/**'
 
 permissions:
   contents: read
@@ -137,6 +156,12 @@ jobs:
           path: C:\vcache
           key: vcpkg-${{ env.VCPKG_COMMIT }}-${{ env.OVERLAY_HASH }}-v1
 
+      - name: Stage CUDA driver headers (native VFG and VFX SR)
+        run: |
+          # Headers only, from NVIDIA's PyPI wheel; without cuda.h both backends compile out.
+          python -m pip install --no-deps --only-binary=:all: --target C:\cuda-hdr nvidia-cuda-runtime-cu12==12.8.90
+          if (-not (Test-Path C:\cuda-hdr\nvidia\cuda_runtime\include\cuda.h)) { throw 'cuda.h missing' }
+
       - name: Configure (preset x64-release)
         run: |
           cmake --preset x64-release -B C:\b `
@@ -146,13 +171,73 @@ jobs:
             -DVEYRA_FFMPEG_ROOT=C:/v/installed/x64-windows `
             -DVEYRA_LIBASS_ROOT=C:/v/installed/x64-windows-static `
             -DVEYRA_LIBDOVI_ROOT=C:/dovi `
+            -DVEYRA_CUDA_DRIVER_INCLUDE_DIR=C:/cuda-hdr/nvidia/cuda_runtime/include `
             "-DCMAKE_PREFIX_PATH=$env:QT_ROOT_DIR"
 
-      - name: Build veyra_qml_ui, virtual camera and shaders
+      - name: Build veyra_qml_ui and shaders
         run: |
-          cmake --build C:\b --parallel --target veyra_qml_ui veyra_virtualcam_components
+          cmake --build C:\b --parallel --target veyra_qml_ui
           $shaders = ninja -C C:\b -t targets all | ForEach-Object { ($_ -split ':')[0] } | Where-Object { $_ -match '^veyra_shader_' } | Sort-Object -Unique
           if ($shaders) { cmake --build C:\b --parallel --target @shaders }
+
+      # veyra_qml_ui does not depend on these. Header-level suites plus every
+      # test CMake registers in this build tree.
+      - name: Build unit tests the player target skips
+        run: |
+          cmake --build C:\b --parallel --target `
+            veyra_logger_tests veyra_edid_peak_tests veyra_dovi_cm4_trim_tests `
+            veyra_dovi_enhanced_curve_tests veyra_instance_recovery_tests `
+            veyra_private_frame_trace_tests veyra_frame_analysis_tests `
+            veyra_caption_presenter_tests `
+            veyra_annexb_parameter_sets_tests veyra_export_timeline_tests `
+            veyra_dlssg_lite_policy_tests veyra_rtx4060ti_profile_tests `
+            veyra_barrier_policy_tests veyra_cpu_thread_policy_tests `
+            veyra_flow_adapt_policy_tests veyra_nvof_input_role_tests `
+            veyra_vrr_profile_tests veyra_audio_gain_tests veyra_parity_tests `
+            veyra_pipeline_tests veyra_scene_tests veyra_ffx_version_select_tests `
+            veyra_capture_latency_queue_tests veyra_decode_packet_buffer_tests `
+            veyra_live_timing_tests veyra_vsr_vfg_hot_path_tests `
+            veyra_present_latency_tests veyra_vfg_overlap_tests `
+            veyra_amd_nr_graph_tests
+
+      - name: Run unit tests that do not need a GPU or an audio endpoint
+        run: |
+          # Shared-library tests need the FFmpeg and libdovi builds on PATH.
+          # Without those directories the process dies as 0xc0000135 before main.
+          $env:PATH = "C:\v\installed\x64-windows\bin;C:\dovi\bin;$env:PATH"
+          # HDMI bitstream and screenshot-alpha stay registered, but their
+          # executables were removed with those features.
+          ctest --test-dir C:\b --output-on-failure --timeout 180 `
+            --exclude-regex 'screenshot_alpha|veyra_hdmi_bitstream'
+          $scratch = Join-Path $env:RUNNER_TEMP 'veyra-unit'
+          Remove-Item -Recurse -Force $scratch -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force $scratch | Out-Null
+          # These three refuse to run without a fresh output directory (exit 2).
+          $withDir = @{
+            'veyra_logger_tests' = 'logger'
+            'veyra_private_frame_trace_tests' = 'private-trace'
+            'veyra_frame_analysis_tests' = 'frame-analysis'
+          }
+          foreach ($exe in @(
+              'veyra_logger_tests','veyra_edid_peak_tests','veyra_dovi_cm4_trim_tests',
+              'veyra_dovi_enhanced_curve_tests','veyra_instance_recovery_tests',
+              'veyra_private_frame_trace_tests','veyra_frame_analysis_tests',
+              'veyra_caption_presenter_tests','veyra_decode_packet_buffer_tests',
+              'veyra_vsr_vfg_hot_path_tests','veyra_present_latency_tests',
+              'veyra_vfg_overlap_tests',
+              'veyra_export_timeline_tests','veyra_rtx4060ti_profile_tests',
+              'veyra_vrr_profile_tests','veyra_audio_gain_tests','veyra_parity_tests',
+              'veyra_pipeline_tests','veyra_scene_tests')) {
+            $path = Join-Path C:\b "$exe.exe"
+            if ($withDir.ContainsKey($exe)) {
+              $dir = Join-Path $scratch $withDir[$exe]
+              Write-Host "RUN $exe $dir"
+              & $path $dir
+            } else {
+              Write-Host "RUN $exe"
+              & $path
+            }
+          }
 
       - name: Stage portable package
         run: |
@@ -167,23 +252,20 @@ jobs:
             New-Item -ItemType Directory -Force (Split-Path $dst) | Out-Null
             Copy-Item $_.FullName $dst
           }
-          # 64-bit module + setup in C:\b\virtualcam, 32-bit module from the x86 ExternalProject.
-          New-Item -ItemType Directory -Force "$stage\virtualcam" | Out-Null
-          foreach ($f in 'virtualcam\veyra-virtualcam64.dll', 'virtualcam\veyra-camera-setup.exe', 'virtualcam-x86\virtualcam\veyra-virtualcam32.dll') {
-            Copy-Item (Join-Path C:\b $f) "$stage\virtualcam"
-          }
           Copy-Item C:\v\installed\x64-windows\bin\*.dll $stage
           Copy-Item C:\dovi\bin\*.dll $stage
           $savedPath = $env:PATH
           try {
             $env:PATH = "$env:QT_ROOT_DIR\bin;$env:SystemRoot\System32;$env:SystemRoot"
+            # Leave d3dcompiler_47 and DXC to System32: Qt's d3dcompiler_47 is 6.3.9600, without cs_5_1 (#436).
             & "$env:QT_ROOT_DIR\bin\windeployqt.exe" --release --qmldir qml --no-translations `
+              --no-system-d3d-compiler --no-system-dxc-compiler `
               --skip-plugin-types qmltooling,generic "$stage\veyra_qml_ui.exe"
             if ($LASTEXITCODE -ne 0) { throw "windeployqt failed with exit code $LASTEXITCODE" }
           } finally {
             $env:PATH = $savedPath
           }
-          foreach ($forbidden in 'dxcompiler.dll', 'dxil.dll') {
+          foreach ($forbidden in 'dxcompiler.dll', 'dxil.dll', 'd3dcompiler_47.dll') {
             if (Test-Path -LiteralPath (Join-Path $stage $forbidden)) {
               throw "Forbidden third-party/compiler DLL deployed into CI stage: $forbidden"
             }

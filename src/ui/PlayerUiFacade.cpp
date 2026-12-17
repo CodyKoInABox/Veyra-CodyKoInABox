@@ -57,20 +57,30 @@ bool sameSnapshot(const veyra::engine::PlayerSnapshot& a, const veyra::engine::P
         a.transport == b.transport && a.sessionId == b.sessionId && a.position == b.position &&
         a.duration == b.duration && a.frames == b.frames && a.generated == b.generated &&
         a.captureHalfRateSuggested == b.captureHalfRateSuggested &&
-        a.status == b.status && a.savedFramePath == b.savedFramePath && a.backendWarning == b.backendWarning && a.nrPreparing == b.nrPreparing && a.sourceNotice == b.sourceNotice &&
+        a.status == b.status && a.savedFramePath == b.savedFramePath && a.savedFrameSecondaryPath == b.savedFrameSecondaryPath && a.savedFrameConvertedToSdr == b.savedFrameConvertedToSdr && a.backendWarning == b.backendWarning && a.nrPreparing == b.nrPreparing && a.sourceNotice == b.sourceNotice &&
         a.applying == b.applying && a.captureEnhancementLoading == b.captureEnhancementLoading &&
         a.rejectedRevision == b.rejectedRevision &&
         a.desired == b.desired && a.applied == b.applied && a.nrActive == b.nrActive &&
+        a.nrModelLabModels == b.nrModelLabModels &&
         a.srActive == b.srActive && a.fgActive == b.fgActive && a.failed == b.failed &&
+        a.fsrSrProviderVersion == b.fsrSrProviderVersion &&
+        a.fgStepDownActive == b.fgStepDownActive && a.fgStepDownRequested == b.fgStepDownRequested &&
+        a.fgStepDownEffective == b.fgStepDownEffective && a.fgStepDownFasterModel == b.fgStepDownFasterModel &&
+        a.fgStepDownMixed == b.fgStepDownMixed && a.fgStepDownAutoRegulate == b.fgStepDownAutoRegulate &&
+        a.fgStepDownEffectiveVfgQuality == b.fgStepDownEffectiveVfgQuality &&
         a.smartSrActive == b.smartSrActive && a.smartSrSettled == b.smartSrSettled && a.smartSrBlocked == b.smartSrBlocked &&
         a.smartSrWidth == b.smartSrWidth && a.smartSrHeight == b.smartSrHeight &&
         a.volume == b.volume && a.muted == b.muted && a.selectedAudioTrack == b.selectedAudioTrack &&
         a.audioTracks.size() == b.audioTracks.size() && a.running == b.running &&
+        a.captureAudio.inputChannels == b.captureAudio.inputChannels &&
+        a.captureAudio.inputBitstream == b.captureAudio.inputBitstream && a.captureAudio.error == b.captureAudio.error &&
         a.sourceWidth == b.sourceWidth && a.sourceHeight == b.sourceHeight &&
         a.sourceDisplayAspect == b.sourceDisplayAspect && a.sourceRotationDegrees == b.sourceRotationDegrees &&
         a.capture == b.capture && a.image == b.image && a.captureRecovering == b.captureRecovering &&
         a.captureReconnectAttempts == b.captureReconnectAttempts && a.captureDriverWaitMs == b.captureDriverWaitMs &&
         a.playbackRate == b.playbackRate && a.vramRunawayMiB == b.vramRunawayMiB && a.vramFullscreenUnsafe == b.vramFullscreenUnsafe &&
+        a.hudLockState == b.hudLockState && a.dynamicHudState == b.dynamicHudState && a.dlssgLiteState == b.dlssgLiteState &&
+        a.vfgDmlActive == b.vfgDmlActive &&
         a.metrics.resolution.base.width == b.metrics.resolution.base.width &&
         a.metrics.resolution.base.height == b.metrics.resolution.base.height &&
         a.metrics.resolution.nr.width == b.metrics.resolution.nr.width &&
@@ -106,9 +116,27 @@ bool PlayerUiFacade::saveChainSession(const veyra::engine::ChainSession& session
 PlayerUiFacade::Frame PlayerUiFacade::poll() {
     // The engine owns the snapshot lock; taking it here and comparing keeps the
     // UI free of the read-modify pattern it used to do at 4 Hz.
-    const auto snapshot = engine_.snapshot();
+    auto snapshot = engine_.snapshot();
+    const bool rejectedLabEdit = pendingNrRevision_ && snapshot.rejectedRevision == pendingNrRevision_;
+    const auto& recoveredLab = snapshot.desired.nrModelLab;
+    const bool stockFallback = snapshot.rejectedRevision > pendingNrRevision_ &&
+        snapshot.desired.revision == snapshot.rejectedRevision && recoveredLab.enabledModels == 0 &&
+        !snapshot.backendWarning.empty() &&
+        veyra::engine::NrModelLabSettings::sameValues(recoveredLab.values(), pending_.nrModelLab.values());
+    if ((rejectedLabEdit || stockFallback) && recoveredLab != pending_.nrModelLab) {
+        pending_.nrModelLab = recoveredLab;
+        lastAcceptedSettings_.reset();
+        veyra::log::info("ui-nr-lab", std::format("rejectedRevision={} restoredModels={}",
+            snapshot.rejectedRevision, unsigned(recoveredLab.enabledModels)));
+    }
     if(pendingNrRevision_&&snapshot.rejectedRevision==pendingNrRevision_&&pending_.nrRuntime==requestedNrRuntime_) {
+        pending_.nr=snapshot.desired.nr;
+        if(pending_.nrLayerCount==snapshot.desired.nrLayerCount){
+            for(uint32_t i=0;i<pending_.nrLayerCount&&i<pending_.nrLayers.size();++i)
+                pending_.nrLayers[i].enabled=snapshot.desired.nrLayers[i].enabled;
+        }
         pending_.nrRuntime=snapshot.desired.nrRuntime;pendingNrRevision_=0;
+        lastAcceptedSettings_.reset();
         for(uint32_t i=0;i<pending_.nrLayerCount&&i<pending_.nrLayers.size();++i)
             pending_.nrLayers[i].runtime=pending_.nrRuntime;
         veyra::log::info("ui-nr-rollback",std::format("rejectedRevision={} restoredRuntime={}",snapshot.rejectedRevision,veyra::engine::nrRuntimeName(pending_.nrRuntime)));
@@ -120,23 +148,83 @@ PlayerUiFacade::Frame PlayerUiFacade::poll() {
     // Never reconcile a rejection older than the UI's latest accepted edit.
     const bool recoveredGraphFg=snapshot.rejectedRevision>=pendingFgRevision_&&
         snapshot.desired.revision==snapshot.rejectedRevision&&
-        (requestedFgBackend_==veyra::engine::FrameGenerationBackend::Vfg||requestedFgBackend_==veyra::engine::FrameGenerationBackend::Anr||
+        (requestedFgBackend_==veyra::engine::FrameGenerationBackend::Vfg||requestedFgBackend_==veyra::engine::FrameGenerationBackend::AmdVfg||requestedFgBackend_==veyra::engine::FrameGenerationBackend::Anr||
          requestedFgBackend_==veyra::engine::FrameGenerationBackend::AmdFrc||requestedFgBackend_==veyra::engine::FrameGenerationBackend::Rife)&&
         snapshot.desired.frameGenerationBackend==requestedFgBackend_&&
         snapshot.desired.vfgQuality==requestedVfgQuality_&&
+        snapshot.desired.amdVfgFlowResolution==requestedAmdVfgFlowResolution_&&
         requestedFgMultiplier_>1&&snapshot.desired.multiplier==1&&
         !snapshot.backendWarning.empty();
     if(pendingFgRevision_&&(snapshot.rejectedRevision==pendingFgRevision_||recoveredGraphFg)&&
        pending_.frameGenerationBackend==requestedFgBackend_&&pending_.multiplier==requestedFgMultiplier_&&
-       pending_.vfgQuality==requestedVfgQuality_){
+       pending_.vfgQuality==requestedVfgQuality_&&pending_.amdVfgFlowResolution==requestedAmdVfgFlowResolution_&&
+       pending_.vfgPerfOptimized==requestedVfgPerfOptimized_&&pending_.fgSmooth==requestedFgSmooth_){
         pending_.frameGenerationBackend=snapshot.desired.frameGenerationBackend;
         pending_.multiplier=snapshot.desired.multiplier;
-        pending_.vfgQuality=snapshot.desired.vfgQuality;pendingFgRevision_=0;
+        pending_.vfgQuality=snapshot.desired.vfgQuality;pending_.vfgAutoRegulate=snapshot.desired.vfgAutoRegulate;
+        pending_.fgSmooth=snapshot.desired.fgSmooth;
+        pending_.vfgPerfOptimized=snapshot.desired.vfgPerfOptimized;
+        pending_.amdVfgFlowResolution=snapshot.desired.amdVfgFlowResolution;pendingFgRevision_=0;
+        lastHandledFgRejection_=snapshot.rejectedRevision;
+        lastAcceptedSettings_.reset();
         veyra::log::info("ui-fg-rollback",std::format("rejectedRevision={} restoredBackend={} restoredMultiplier={}",
             snapshot.rejectedRevision,int(pending_.frameGenerationBackend),pending_.multiplier));
+    }else if(snapshot.rejectedRevision!=0&&snapshot.rejectedRevision!=lastHandledFgRejection_&&
+             (pendingFgRevision_==0||snapshot.rejectedRevision>=pendingFgRevision_)&&
+             snapshot.desired.frameGenerationBackend==veyra::engine::FrameGenerationBackend::Vfg&&
+             pending_.frameGenerationBackend==veyra::engine::FrameGenerationBackend::Vfg&&
+             !snapshot.backendWarning.empty()&&
+             (snapshot.desired.vfgQuality!=pending_.vfgQuality||
+              snapshot.desired.vfgAutoRegulate!=pending_.vfgAutoRegulate||
+              snapshot.desired.fgSmooth!=pending_.fgSmooth||
+              (pending_.multiplier>1&&snapshot.desired.multiplier==1))){
+        // Source-open, capture-startup (`pendingFgRevision_ == 0`), or runtime Ada fault
+        // recovery may downgrade VFG quality/auto-regulate (or disable VFG on CUDA poison)
+        // under an engine-assigned revision without changing multiplier to 1 or matching
+        // requestedVfgQuality_. Reconcile once per rejection without clobbering newer edits.
+        pending_.frameGenerationBackend=snapshot.desired.frameGenerationBackend;
+        pending_.multiplier=snapshot.desired.multiplier;
+        pending_.vfgQuality=snapshot.desired.vfgQuality;
+        pending_.vfgAutoRegulate=snapshot.desired.vfgAutoRegulate;
+        pending_.fgSmooth=snapshot.desired.fgSmooth;
+        pending_.amdVfgFlowResolution=snapshot.desired.amdVfgFlowResolution;
+        pendingFgRevision_=0;
+        lastHandledFgRejection_=snapshot.rejectedRevision;
+        lastAcceptedSettings_.reset();
+        veyra::log::info("ui-fg-rollback",std::format(
+            "vfg-downgrade rejectedRevision={} restoredQuality={} restoredAutoRegulate={} restoredFgSmooth={} restoredMultiplier={}",
+            snapshot.rejectedRevision,pending_.vfgQuality,pending_.vfgAutoRegulate?1:0,pending_.fgSmooth?1:0,pending_.multiplier));
+    }
+    // A source open can assign a fresh revision to a saved SR choice. Wait
+    // for the safe tier to be applied and leave any newer request alone.
+    if(pendingSrRevision_&&snapshot.rejectedRevision==pendingSrRevision_)pending_.sr=snapshot.desired.sr;
+    if (pendingSrRevision_ && snapshot.rejectedRevision >= pendingSrRevision_ &&
+        snapshot.applied.revision >= snapshot.rejectedRevision &&
+        snapshot.applied.revision == snapshot.desired.revision && !snapshot.applying &&
+        pending_.sr && snapshot.applied.sr) {
+        using namespace veyra::engine;
+        constexpr auto ultra = videoSrQualityFor(VideoSrFamily::Deblur, 4);
+        constexpr auto medium = videoSrQualityFor(VideoSrFamily::Deblur, 2);
+        const auto restoreTier = [&](uint32_t& pending, uint32_t desired, uint32_t applied) {
+            if (pending != ultra || desired != medium || applied != medium) return false;
+            pending = medium;
+            return true;
+        };
+        const bool primary = restoreTier(pending_.videoSrQuality,
+            snapshot.desired.videoSrQuality, snapshot.applied.videoSrQuality);
+        const bool secondary = pending_.dualSrEnabled && snapshot.applied.dualSrEnabled &&
+            restoreTier(pending_.dualSrQuality, snapshot.desired.dualSrQuality, snapshot.applied.dualSrQuality);
+        if (primary || secondary) {
+            pendingSrRevision_ = snapshot.applied.revision;
+            lastAcceptedSettings_.reset();
+            veyra::log::info("ui-sr-rollback", std::format("rejectedRevision={} quality={} dualQuality={}",
+                snapshot.rejectedRevision, pending_.videoSrQuality, pending_.dualSrQuality));
+        }
+    }
+    if (haveLast_ && snapshot.sessionId != last_.sessionId) {
+        lastAcceptedSettings_.reset();
     }
     Frame frame;
-    frame.snapshot = snapshot;
     frame.changed = !haveLast_ || !sameSnapshot(snapshot, last_);
     if (frame.changed) {
         last_ = snapshot;
@@ -144,6 +232,9 @@ PlayerUiFacade::Frame PlayerUiFacade::poll() {
         ++revision_;
     }
     frame.revision = revision_;
+    // The engine copy is ours: hand it over instead of deep-copying every
+    // string, vector and metrics block again on each UI tick.
+    frame.snapshot = std::move(snapshot);
     return frame;
 }
 
@@ -151,6 +242,28 @@ bool PlayerUiFacade::applySettings(const veyra::engine::EnhancementSettings& sav
                                   std::optional<veyra::engine::ChainRuntimeOrder> order) {
     auto settings=savedSettings;
     settings.content=veyra::engine::currentContentRate(settings.content);
+    // Same-value gate, complementing the engine-side one in
+    // EngineController::publishSettingsRequest. That gate returns early for a
+    // request EQUAL to desired_, but a request that differs in any non-video
+    // field (audio, subtitle, preference state carried along in the struct) still
+    // bumps the revision and flips snapshot_.applying - measured 2026-12-05:
+    // during one playback start, such requests arrived every 40-50 ms for about
+    // three seconds, 25 revisions in a row, and each flip made the UI show the
+    // "applying picture settings" spinner even though the video configuration
+    // never changed (sameVideoConfiguration stays true, so no graph rebuild -
+    // the cost is the spinner flicker and the churn, not a rebuild).
+    //
+    // Call sites re-commit without checking: mode switches that re-apply the
+    // active configuration, preference writes that rebuild settings from
+    // scratch, session restore paths. A request identical to the last ACCEPTED
+    // one is a no-op by definition: report success and leave the engine alone.
+    // Compared AFTER the content-rate normalisation above, because that is the
+    // field the engine actually sees. Requests carrying an `order` (chain
+    // layout) bypass the gate on purpose - a different runtime order is never a
+    // no-op even when the settings struct happens to compare equal.
+    if (lastAcceptedSettings_ && settings == *lastAcceptedSettings_ && !order) {
+        return true;
+    }
     uint64_t acceptedRevision=0;
     if (!engine_.requestSettings(settings, order,&acceptedRevision)) return false;
     veyra::log::info("ui-settings-request", std::format(
@@ -158,10 +271,15 @@ bool PlayerUiFacade::applySettings(const veyra::engine::EnhancementSettings& sav
         int(settings.srTarget), settings.videoSrQuality, int(settings.frameGenerationBackend), int(settings.opticalFlowBackend),
         uint32_t(settings.srPrescale), uint32_t(settings.srOutput)));
     pending_ = settings;
+    lastAcceptedSettings_ = settings;
     pendingFgRevision_=acceptedRevision;
     pendingNrRevision_=acceptedRevision;requestedNrRuntime_=settings.nrRuntime;
+    pendingSrRevision_=acceptedRevision;
     requestedFgBackend_=settings.frameGenerationBackend;requestedFgMultiplier_=settings.multiplier;
     requestedVfgQuality_=settings.vfgQuality;
+    requestedVfgPerfOptimized_=settings.vfgPerfOptimized;
+    requestedFgSmooth_=settings.fgSmooth;
+    requestedAmdVfgFlowResolution_=settings.amdVfgFlowResolution;
     return true;
 }
 
@@ -173,7 +291,7 @@ bool PlayerUiFacade::applying() const {
 
 bool PlayerUiFacade::applyPreset(size_t index) {
     const auto& entries = presets_.entries();
-    if (index >= entries.size()) { error_ = L"预设不存在"; return false; }
+    if (index >= entries.size()) { error_ = L"The preset does not exist"; return false; }
     auto settings = pending_;
     veyra::engine::PresetLibrary::apply(entries[index], settings);
     return applySettings(settings);
@@ -208,7 +326,7 @@ bool PlayerUiFacade::importLegacyStores() {
             if (legacy.name.empty()) continue;
             veyra::engine::PresetEntry entry;
             entry.name = legacy.name;
-            entry.note = chainOnly ? L"由旧的 NR 预设导入" : L"由旧预设导入";
+            entry.note = chainOnly ? L"Imported from an old NR preset" : L"Imported from an old preset";
             entry.kind = veyra::engine::ChainMode::List;
             entry.builtin = false;
             if (chainOnly) {
@@ -305,14 +423,14 @@ bool PlayerUiFacade::savePreferencesLocked() {
     const auto temporary = std::filesystem::path(preferencesPath()).concat(L".tmp");
     const auto data = out.str();
     HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) { error_ = L"界面状态写入失败"; return false; }
+    if (file == INVALID_HANDLE_VALUE) { error_ = L"Could not write the interface state"; return false; }
     DWORD written = 0;
     const bool ok = WriteFile(file, data.data(), DWORD(data.size()), &written, nullptr) && written == data.size() && FlushFileBuffers(file);
     CloseHandle(file);
     if (!ok || !MoveFileExW(temporary.c_str(), preferencesPath().c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         std::error_code ec;
         std::filesystem::remove(temporary, ec);
-        error_ = ok ? L"界面状态替换失败" : L"界面状态写入失败";
+        error_ = ok ? L"Could not replace the interface state" : L"Could not write the interface state";
         return false;
     }
     return true;
@@ -324,19 +442,19 @@ bool PlayerUiFacade::loadPreferences() {
     // Missing file is the normal first-run case.
     if (!std::filesystem::exists(preferencesPath())) return true;
     std::ifstream f(preferencesPath(), std::ios::binary);
-    if (!f) { error_ = L"界面状态无法读取"; return false; }
+    if (!f) { error_ = L"The interface state cannot be read"; return false; }
     const std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     std::istringstream in(data);
     in.imbue(std::locale::classic());
     std::string magic;
     int version = 0;
     size_t count = 0;
-    if (!(in >> magic >> version) || magic != "VEYRA_UI_SESSION" || version != 1) { error_ = L"界面状态版本不支持"; return false; }
-    if (!(in >> count) || count > 32) { error_ = L"界面状态条目数非法"; return false; }
+    if (!(in >> magic >> version) || magic != "VEYRA_UI_SESSION" || version != 1) { error_ = L"Interface state version not supported"; return false; }
+    if (!(in >> count) || count > 32) { error_ = L"Invalid number of interface state entries"; return false; }
     std::vector<RecentEntry> recent;
     for (size_t i = 0; i < count; ++i) {
         std::string path, label;
-        if (!(in >> std::quoted(path) >> std::quoted(label))) { error_ = L"界面状态条目损坏"; return false; }
+        if (!(in >> std::quoted(path) >> std::quoted(label))) { error_ = L"An interface state entry is damaged"; return false; }
         if (path.empty()) {
             if (std::string_view(label).starts_with(protectedRecentPrefix)) {
                 const auto network = ProtectedNetworkAddress::restore(std::string_view(label).substr(protectedRecentPrefix.size()));
@@ -346,13 +464,29 @@ bool PlayerUiFacade::loadPreferences() {
         }
         auto local = wide(path);
         if (local.empty() || media::networkMediaInput(local)) continue;
-        const bool exists = std::filesystem::exists(local);
+        // Skip synchronous existence checks for UNC shares and mapped network drives
+        // (offline NAS/SMB can stall startup for 15-30 seconds), while preserving fast
+        // local-drive presence checks.
+        bool exists = true;
+        const bool isUnc = (local.size() >= 2 && ((local[0] == L'\\' && local[1] == L'\\') || (local[0] == L'/' && local[1] == L'/')));
+        if (!isUnc) {
+            bool remoteDrive = false;
+            if (local.size() >= 2 && local[1] == L':') {
+                const wchar_t root[4]{local[0], L':', L'\\', L'\0'};
+                const UINT dtype = GetDriveTypeW(root);
+                remoteDrive = (dtype == DRIVE_REMOTE || dtype == DRIVE_NO_ROOT_DIR);
+            }
+            if (!remoteDrive) {
+                std::error_code ec;
+                exists = std::filesystem::exists(local, ec);
+            }
+        }
         recent.push_back({std::move(local), wide(label), exists, {}});
     }
     CaptureSession session;
     int valid = 0;
     std::string device, format, preset;
-    if (!(in >> valid >> std::quoted(device) >> std::quoted(format) >> std::quoted(preset) >> session.fps)) { error_ = L"界面状态采集会话损坏"; return false; }
+    if (!(in >> valid >> std::quoted(device) >> std::quoted(format) >> std::quoted(preset) >> session.fps)) { error_ = L"The capture session in the interface state is damaged"; return false; }
     session.devicePath = wide(device);
     session.formatKey = wide(format);
     session.presetName = wide(preset);

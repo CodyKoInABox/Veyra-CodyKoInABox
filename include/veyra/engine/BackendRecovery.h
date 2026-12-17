@@ -7,9 +7,9 @@ enum class FailedBackend { None, Infrastructure, OpticalFlow, NgxCore, Nr, Sr, F
 // universal minimum driver. Preserve the real result and suggest recovery.
 constexpr const wchar_t* ngxFailureHint(uint64_t result) {
     switch(uint32_t(result)) {
-    case 0xBAD00002:return L"平台或驱动初始化失败；请更新 NVIDIA 驱动或选择兼容运行库";
-    case 0xBAD00001:return L"显卡、驱动或运行库不支持所选功能";
-    default:return L"初始化失败；详细原因见诊断日志";
+    case 0xBAD00002:return L"Platform or driver initialization failed; update the NVIDIA driver or choose a compatible runtime";
+    case 0xBAD00001:return L"The GPU, driver or runtime does not support the selected feature";
+    default:return L"Initialization failed; see the diagnostic log for details";
     }
 }
 // amdNr: the adapter is AMD, where NR runs on the lmxxf runtime (the graph
@@ -20,30 +20,35 @@ inline bool disableUnsupportedNvidiaEffects(EnhancementSettings& settings,bool n
     settings.sr=settings.sr&&videoSrRunsOn(settings.videoSrQuality,nvidia,amdNr);
     if(nvidia)return settings.sr!=before.sr;
     if(!amdNr)settings.nr=false;
-    // NVOF does not exist on these adapters; NR motion uses AMD FidelityFX flow.
-    if(amdNr&&settings.nr&&settings.opticalFlowBackend==OpticalFlowBackend::Nvidia)
+    // NVOF does not exist on these adapters; every non-NVIDIA vendor (AMD NR
+    // motion, Intel SR/FG guidance) uses the cross-vendor FidelityFX flow.
+    // Switching optical flow alone does not disable a user-selected stage.
+    if(settings.opticalFlowBackend==OpticalFlowBackend::Nvidia)
         settings.opticalFlowBackend=OpticalFlowBackend::AmdFidelityFx;
     settings.videoHdr.enabled=false;
     if(settings.frameGenerationBackend==FrameGenerationBackend::Dlss)settings.multiplier=1;
-    return settings!=before;
+    return settings.nr!=before.nr||settings.sr!=before.sr||
+        settings.videoHdr.enabled!=before.videoHdr.enabled||settings.multiplier!=before.multiplier;
 }
 // A stage that only an NVIDIA adapter can run is still requested: NR outside
 // the AMD runtime, unsupported SR, and frame generation other than the
 // cross-vendor XeSS/FSR providers.
 inline bool nvidiaOnlyStagesRequested(bool nr,bool sr,bool fg,const EnhancementSettings& settings,bool amdNr){
+    const bool fgOk = crossVendorFrameGeneration(settings.frameGenerationBackend) ||
+        (amdNr && settings.frameGenerationBackend == FrameGenerationBackend::Vfg);
     return (nr&&!amdNr)||(sr&&!videoSrRunsOn(settings.videoSrQuality,false,amdNr))||
-        (fg&&!crossVendorFrameGeneration(settings.frameGenerationBackend));
+        (fg&&!fgOk);
 }
 inline const wchar_t* backendFailureName(FailedBackend backend) {
     switch(backend){
-    case FailedBackend::OpticalFlow:return L"光流";
-    case FailedBackend::NgxCore:return L"NGX 核心";
+    case FailedBackend::OpticalFlow:return L"Optical flow";
+    case FailedBackend::NgxCore:return L"NGX core";
     case FailedBackend::Nr:return L"NR";
-    case FailedBackend::Sr:return L"超分";
-    case FailedBackend::Fg:return L"帧生成";
+    case FailedBackend::Sr:return L"SR";
+    case FailedBackend::Fg:return L"Frame generation";
     case FailedBackend::VideoHdr:return L"RTX Video HDR";
     case FailedBackend::Dlaa:return L"DLAA";
-    default:return L"GPU / 输入 / 显示资源";
+    default:return L"GPU / input / display resources";
     }
 }
 // Disable only the failed feature and its consumers. Never substitute zero
@@ -59,7 +64,14 @@ inline bool disableFailedBackend(EnhancementSettings& settings,FailedBackend bac
     case FailedBackend::Dlaa:disableDlaa();break;
     case FailedBackend::VideoHdr:settings.videoHdr.enabled=false;break;
     case FailedBackend::Nr:settings.nr=false;break;
-    case FailedBackend::Sr:settings.sr=false;break;
+    case FailedBackend::Sr:
+        // FSR 4 SR needs an RX 9000 whose driver provider offers the ML version.
+        // Downgrading to FSR 3.1 (any DirectX 12 GPU) keeps upscaling running
+        // instead of turning the stage off; the caller says so. A failing FSR 3.1
+        // then disables SR as before.
+        if(settings.fsrSrVersion==FsrSrVersion::Fsr4&&settings.usesFsrSr())settings.fsrSrVersion=FsrSrVersion::Fsr31;
+        else settings.sr=false;
+        break;
     // FSR 4 ML needs an RX 9000 whose driver provider offers the ML version.
     // Without it FSR 3.1 (any DirectX 12 GPU) keeps 2X frame generation running
     // instead of turning it off; the caller says so. A failing FSR 3.1 then

@@ -1,5 +1,5 @@
 // The number beside a slider. A click turns it into a text field in place
-// (field request 2026-10-05: "所有的调整参数的滑条，要可以点击数字直接输入"):
+// (field request 2026-10-05: "All sliders for adjusting parameters must be able to click on the numbers to enter directly"):
 // Enter or leaving the field applies the typed value through the slider, so the
 // range clamp, inputScale and the owner's onMoved are the slider's own; Esc cancels.
 import QtQuick
@@ -17,12 +17,27 @@ Item {
     implicitWidth: label.implicitWidth
     implicitHeight: Math.max(label.implicitHeight, 20)
 
+    function focusInput() {
+        if (!editor.visible) return
+        input.forceActiveFocus()
+        input.selectAll()
+    }
     function openEditor() {
         if (!editable) return
         input.text = Number((slider.value * slider.inputScale).toFixed(slider.inputDecimals)).toString()
         editor.visible = true
-        input.forceActiveFocus()
-        input.selectAll()
+        if (valueText.Window.window) valueText.Window.window.requestActivate()
+        focusInput()
+    }
+    // Owned Qt.Tool windows (e.g. FullscreenBar) activate asynchronously on Windows;
+    // re-focus once activation completes so main & numpad typing always lands in the box (#471).
+    Connections {
+        target: valueText.Window.window
+        enabled: editor.visible
+        function onActiveChanged() {
+            if (valueText.Window.window && valueText.Window.window.active && editor.visible)
+                valueText.focusInput()
+        }
     }
     function closeEditor(apply) {
         if (!editor.visible) return
@@ -95,7 +110,19 @@ Item {
             Keys.onEscapePressed: valueText.closeEditor(false)
             // Typing must not reach the window's seek / volume shortcuts.
             Keys.onShortcutOverride: event => event.accepted = true
-            onActiveFocusChanged: if (!activeFocus && editor.visible) valueText.closeEditor(true)
+            onActiveFocusChanged: if (!activeFocus && editor.visible && (!valueText.Window.window || valueText.Window.window.active)) valueText.closeEditor(true)
+        }
+    }
+    Loader {
+        active: valueText.editing
+        sourceComponent: TapHandler {
+            parent: valueText.Window.window ? valueText.Window.window.contentItem : valueText
+            enabled: valueText.editing
+            gesturePolicy: TapHandler.DragThreshold
+            onPressedChanged: if (pressed) {
+                const p = editor.mapFromItem(parent, point.position.x, point.position.y)
+                if (!editor.contains(p)) valueText.closeEditor(true)
+            }
         }
     }
 }

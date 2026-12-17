@@ -35,14 +35,13 @@ public:
     // input extent: the original graph aliased the working texture instead of
     // downsampling, and that byte-exact behaviour must survive. Null means the
     // layer allocates its own NR-extent input and the downsample runs.
-    bool create(ID3D12Device* device, uint32_t width, uint32_t height,
-                uint32_t fullWidth, uint32_t fullHeight,
-                ID3D12Resource* zeroMotion, ID3D12Resource* zeroDepth,
-                ID3D12Resource* borrowedInput = nullptr, ID3D12Resource* borrowedMotion = nullptr);
-    void close();
-    bool createAmdHdrProxy(ID3D12Device* device);
+    bool create(ID3D12Device*, uint32_t, uint32_t, uint32_t, uint32_t, ID3D12Resource*, ID3D12Resource*,
+                ID3D12Resource* = nullptr, ID3D12Resource* = nullptr, bool = true) { return false; }
+    bool createResidualStack(ID3D12Device*,uint32_t,uint32_t) { return false; }
+    void close() {}
+    bool createAmdHdrProxy(ID3D12Device*) { return false; }
 
-    bool created() const { return proxy_ != nullptr; }
+    bool created() const { return proxy_ != nullptr; } // A real inference instance.
     NVSDK_NGX_Handle* handle() const { return handle_; }
     void setHandle(NVSDK_NGX_Handle* handle) { handle_ = handle; }
     NVSDK_NGX_Parameter* parameters() const { return parameters_; }
@@ -55,7 +54,6 @@ public:
     ID3D12Resource* finalRgba() const { return finalRgba_.Get(); }
     ID3D12Resource* amdHdrProxy() const { return amdHdrProxy_.Get(); }
     ID3D12Resource* amdHdrNeural() const { return amdHdrNeural_.Get(); }
-    ID3D12Resource* residual() const { return residual_.Get(); }
     ID3D12Resource* zeroMotion() const { return zeroMotion_; }
     ID3D12Resource* motion() const { return motion_.Get(); }
     // The full-extent image this layer composites onto, and the full-extent
@@ -98,7 +96,7 @@ public:
     bool historyValid = false;
 
 private:
-    ComPtr<ID3D12Resource> input_, proxy_, neural_, finalRgba_, residual_, outputFull_;
+    ComPtr<ID3D12Resource> input_, proxy_, neural_, finalRgba_, outputFull_;
     // Allocated only for AMD NR on a native HDR working graph. The runtime
     // sees an SDR linear proxy; the original HDR input remains untouched.
     ComPtr<ID3D12Resource> amdHdrProxy_, amdHdrNeural_;

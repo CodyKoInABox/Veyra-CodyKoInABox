@@ -14,11 +14,11 @@ Rectangle {
     }
     signal edited(string text)
     // Every keystroke. editingFinished alone needs Enter or a focus change: typing a
-    // value and clicking 连接 (which takes no focus) or closing the dialog lost it.
+    // value and clicking connection (which takes no focus) or closing the dialog lost it.
     signal typed(string text)
     implicitHeight: 30
     radius: 9
-    color: Qt.rgba(1, 1, 1, 0.04)
+    color: Theme.tint(0.04)
     border.width: 1
     border.color: field.activeFocus ? Theme.accent : Theme.stroke
     TextInput {

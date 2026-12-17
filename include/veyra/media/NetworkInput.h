@@ -49,7 +49,9 @@ inline int seekMediaInput(AVFormatContext& input, int64_t targetUs, int64_t star
         return avformat_flush(&input);
     }
     // With stream index -1 the target is in AV_TIME_BASE units.
-    return av_seek_frame(&input, -1, targetUs + startTimeUs, AVSEEK_FLAG_BACKWARD);
+    // Match MediaFileSource::framePts() / AudioPipeline: only add positive container start_time.
+    const int64_t startOffsetUs = startTimeUs > 0 ? startTimeUs : 0;
+    return av_seek_frame(&input, -1, targetUs + startOffsetUs, AVSEEK_FLAG_BACKWARD);
 }
 
 // Per-operation deadlines only on networks; immediate owner cancellation on all inputs.
@@ -74,6 +76,19 @@ inline void networkMediaOptions(AVDictionary** options){
     static std::once_flag initialized;std::call_once(initialized,[]{avformat_network_init();});
     av_dict_set(options,"rw_timeout","15000000",0);av_dict_set(options,"timeout","15000000",0);
     av_dict_set(options,"rtsp_transport","tcp",0);
+}
+// The protocols FFmpeg may open for a network source, nested playlists, keys and
+// redirects included: those of its own scheme family, never file: or other local
+// protocols a remote HLS/DASH manifest could name.
+inline void networkProtocolWhitelist(AVDictionary** options,std::wstring_view path){
+    const auto colon=path.find(L':');
+    std::wstring scheme(path.substr(0,colon==std::wstring_view::npos?0:colon));
+    for(auto& ch:scheme)ch=std::towlower(ch);
+    const char* allowed=nullptr;
+    if(scheme==L"http"||scheme==L"https")allowed="http,https,httpproxy,tcp,tls,crypto,data";
+    else if(scheme==L"rtsp")allowed="rtsp,rtsps,rtp,srtp,tcp,udp,tls,http,https,httpproxy";
+    else if(scheme==L"udp"||scheme==L"rtp")allowed="udp,rtp,srtp";
+    if(allowed)av_dict_set(options,"protocol_whitelist",allowed,0);
 }
 // Extra HTTP request headers, one "Name: value" per line.
 //

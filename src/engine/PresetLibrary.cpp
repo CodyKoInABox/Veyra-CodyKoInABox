@@ -1,11 +1,14 @@
 #include "veyra/engine/PresetLibrary.h"
+#include "veyra/engine/AmdVfgSettingsCodec.h"
 #include "veyra/engine/NrCorrectionCodec.h"
+#include "veyra/engine/NrEditingCodec.h"
 #include "veyra/engine/ProtectionCodec.h"
 
 #include <windows.h>
 
 #include <algorithm>
 #include <fstream>
+#include <initializer_list>
 #include <iomanip>
 #include <limits>
 #include <sstream>
@@ -15,7 +18,49 @@ namespace {
 // Six full grades per entry (plus the legacy first-grade field), up to 64
 // entries. Never remove the file-size guard as LUT names are external input.
 constexpr size_t kMaxPresetBytes = 2u * 1024u * 1024u;
-void writeRendering(std::ostream& out,const ChainGlobalSettings& g,bool vfg=false,bool tuning=false,bool dlss=false,bool srStage=false,bool dual=false,bool rcas=false,bool smart=false){out<<' '<<int(g.hdrOutputMode)<<' '<<int(g.fgMotion)<<' '<<int(g.srMotion)<<' '<<int(g.nrMotion);if(vfg)out<<' '<<g.vfgQuality;
+// v30 and session v25 are the independent 2.2.3 residual stack format.
+constexpr int kNrEditingPresetVersion = 31;
+constexpr int kNrEditingSessionVersion = 26;
+// v32 and session v27 add AMD-only DirectML VFG (FrameGenerationBackend::AmdVfg = 8).
+constexpr int kAmdVfgPresetVersion = 32;
+constexpr int kAmdVfgSessionVersion = 27;
+// v33 and session v28 add explicit FSR SR provider version selection (fsrSrVersion)
+// and Intel Arc FSR4 ML upscaling (kVideoSrFsr4 = 28).
+constexpr int kFsrSrVersionPresetVersion = 33;
+constexpr int kFsrSrVersionSessionVersion = 28;
+// v34 and session v29 store per-layer HDR highlight protection.
+constexpr int kHdrProtectionPresetVersion = 34;
+constexpr int kHdrProtectionSessionVersion = 29;
+
+bool hasHdrProtection(const EffectChain& chain) {
+    return std::any_of(chain.nodes.begin(), chain.nodes.begin() + chain.nodeCount, [](const auto& node) {
+        return node.type == EffectType::NrEnhance && node.nr.model.hdrHighlightProtection;
+    });
+}
+
+bool configurationHasHdrProtection(const ChainConfiguration& config) {
+    return hasHdrProtection(config.chain) || (config.editor && hasHdrProtection(config.editor->nodes));
+}
+
+bool hasNrLayerEditing(const EffectChain& chain) {
+    return std::any_of(chain.nodes.begin(), chain.nodes.begin()+chain.nodeCount, [](const auto& node) {
+        const auto& nr=node.nr;
+        return (node.type==EffectType::Color&&node.color.afterNr)||
+            (node.type==EffectType::NrEnhance && (nr.residual.fineTune!=NrFineTuneSettings{}||
+                nr.residualStack||nr.stackStrength!=1||nr.stackLimit!=0||nr.stackDetail!=0));
+    });
+}
+bool hasNrEditingGlobals(const ChainGlobalSettings& config) {
+    return config.nrModelLab != NrModelLabSettings{} || config.nvidiaFlowGrid != kDefaultNvidiaFlowGrid ||
+        deblurVideoSr(config.videoSrQuality) || deblurVideoSr(config.dualSrQuality);
+}
+bool hasNrEditing(const ChainConfiguration& config) {
+    return hasNrEditingGlobals(config) || hasNrLayerEditing(config.chain) ||
+        (config.editor && (hasNrLayerEditing(config.editor->nodes) ||
+            (config.editor->globals && hasNrEditingGlobals(*config.editor->globals))));
+}
+
+void writeRendering(std::ostream& out,const ChainGlobalSettings& g,bool vfg=false,bool tuning=false,bool dlss=false,bool srStage=false,bool dual=false,bool rcas=false,bool smart=false,bool nrEditing=false,bool amdVfg=false,bool fsrSrVer=false){out<<' '<<int(g.hdrOutputMode)<<' '<<int(g.fgMotion)<<' '<<int(g.srMotion)<<' '<<int(g.nrMotion);if(vfg)out<<' '<<g.vfgQuality;
     // Static HDR output tuning: library v11 / session v6.
     // Older mainline versions keep their original NR/Flow layout.
     if(tuning)out<<' '<<g.hdrCurve.shadowLiftEv100<<' '<<g.hdrCurve.shadowRangeNits<<' '<<g.hdrCurve.midGrayNits<<' '
@@ -29,8 +74,11 @@ void writeRendering(std::ostream& out,const ChainGlobalSettings& g,bool vfg=fals
     if(dual)out<<' '<<g.dualSrEnabled<<' '<<uint32_t(g.dualSrTarget)<<' '<<g.dualSrQuality;
     if(rcas)out<<' '<<g.fsrSrSharpness;
     if(smart)out<<' '<<g.smartSr;
+    if(nrEditing)writeNrEditingGlobals(out,g.nrModelLab,g.nvidiaFlowGrid);
+    if (amdVfg) writeAmdVfgFlowResolution(out, g.amdVfgFlowResolution);
+    if (fsrSrVer) out << ' ' << uint32_t(g.fsrSrVersion);
 }
-bool readRendering(std::istream& in,ChainGlobalSettings& g,bool vfg=false,bool tuning=false,bool dlss=false,bool srStage=false,bool dual=false,bool rcas=false,bool smart=false){
+bool readRendering(std::istream& in,ChainGlobalSettings& g,bool vfg=false,bool tuning=false,bool dlss=false,bool srStage=false,bool dual=false,bool rcas=false,bool smart=false,bool nrEditing=false,bool amdVfg=false,bool fsrSrVer=false){
     int hdr,fg,sr,nr;
     if(!(in>>hdr>>fg>>sr>>nr))return false;
     g.hdrOutputMode=HdrOutputMode(hdr);g.fgMotion=MotionSource(fg);g.srMotion=MotionSource(sr);g.nrMotion=MotionSource(nr);
@@ -49,14 +97,33 @@ bool readRendering(std::istream& in,ChainGlobalSettings& g,bool vfg=false,bool t
     if(dual){int enabled=0;uint32_t target=0;if(!(in>>enabled>>target>>g.dualSrQuality)||enabled<0||enabled>1)return false;g.dualSrEnabled=enabled!=0;g.dualSrTarget=pipeline::SrTarget(target);}
     if(rcas&&!(in>>g.fsrSrSharpness))return false;
     if(smart){int enabled=0;if(!(in>>enabled)||enabled<0||enabled>1)return false;g.smartSr=enabled!=0;}
+    if(nrEditing&&!readNrEditingGlobals(in,g.nrModelLab,g.nvidiaFlowGrid))return false;
+    if (amdVfg && !readAmdVfgFlowResolution(in, g.amdVfgFlowResolution)) return false;
+    if (fsrSrVer) {
+        uint32_t ver = 0;
+        if (!(in >> ver) || ver >= kFsrSrVersionCount) return false;
+        g.fsrSrVersion = static_cast<FsrSrVersion>(ver);
+    }
     EnhancementSettings s;g.apply(s);return s.validate().empty();
 }
 void applyRenderingPreset(const PresetEntry& e,EnhancementSettings& s){
     if(!e.globals)return;
     const auto fg=s.frameGenerationBackend;const auto fgMotion=s.fgMotion;const auto quality=s.vfgQuality;
+    const auto amdFlow = s.amdVfgFlowResolution;
+    const auto nvidiaFlow = s.vfgFlowResolution;
+    const auto nvidiaHighFlow = s.vfgHighFlowResolution;
+    const bool includesFg = (e.contents & presetContentMask(PresetContent::FrameGeneration)) != 0;
     if(e.contents&presetContentMask(PresetContent::Chain))e.globals->apply(s);
-    if(e.contents&presetContentMask(PresetContent::FrameGeneration))s.fgMotion=e.globals->fgMotion;
+    if (includesFg) s.fgMotion = e.globals->fgMotion;
     else{s.frameGenerationBackend=fg;s.fgMotion=fgMotion;s.vfgQuality=quality;}
+    if (includesFg && e.fg.backend == FrameGenerationBackend::AmdVfg) {
+        s.amdVfgFlowResolution = e.globals->amdVfgFlowResolution;
+        s.vfgQuality = quality;
+        s.vfgFlowResolution = nvidiaFlow;
+        s.vfgHighFlowResolution = nvidiaHighFlow;
+    } else {
+        s.amdVfgFlowResolution = amdFlow;
+    }
 }
 bool hasOutputControls(const EffectChain& chain) {
     return chain.countOf(EffectType::Exclusion)||chain.countOf(EffectType::NrStabilizer);
@@ -84,11 +151,12 @@ bool nameOk(const std::wstring& s) {
 void PresetLibrary::addBuiltins() {
     if (!includeBuiltins_) return;
     auto add = [this](const wchar_t* name, const wchar_t* note, ChainMode kind, bool nr, bool sr,
-                      uint32_t multiplier, bool hdr, bool color) {
+                      uint32_t multiplier, bool hdr, bool color,
+                      pipeline::SrTarget srTarget = pipeline::SrTarget::Uhd4K) {
         PresetEntry entry;
         entry.name = name; entry.note = note; entry.kind = kind; entry.builtin = true;
         EnhancementSettings s;
-        s.nr = nr; s.sr = sr; s.multiplier = multiplier;
+        s.nr = nr; s.sr = sr; s.srTarget = srTarget; s.multiplier = multiplier;
         s.videoHdr.enabled = hdr; s.color.enabled = color;
         entry.chain = toChain(s);
         entry.color = s.color;
@@ -98,10 +166,10 @@ void PresetLibrary::addBuiltins() {
     if (!entries_.empty()) return;
     // Built-ins are the same in both modes: the chain differs only by order,
     // and a list preset describes the product order by construction.
-    add(L"原画", L"所有增强关闭", ChainMode::List, false, false, 1, false, false);
-    add(L"流畅", L"超分 2K · 补帧 2X", ChainMode::List, false, true, 2, false, false);
-    add(L"均衡", L"超分 4K · NR 1 层 · 补帧 2X", ChainMode::List, true, true, 2, false, false);
-    add(L"极致", L"超分 4K · NR 1 层 · HDR · 补帧 2X", ChainMode::List, true, true, 2, true, false);
+    add(L"Original", L"All enhancements off", ChainMode::List, false, false, 1, false, false);
+    add(L"Smooth", L"SR 2K · FG 2X", ChainMode::List, false, true, 2, false, false, pipeline::SrTarget::Qhd);
+    add(L"Balanced", L"SR 4K · NR 1 layer · FG 2X", ChainMode::List, true, true, 2, false, false);
+    add(L"Ultimate", L"SR 4K · NR 1 layer · HDR · FG 2X", ChainMode::List, true, true, 2, true, false);
 }
 
 static bool hasExclusionModes(const EffectChain& chain) {
@@ -131,6 +199,46 @@ static bool configurationHasRcas(const ChainConfiguration& config) {
 static bool configurationHasSmartSr(const ChainConfiguration& config) {
     return config.smartSr||(config.editor&&config.editor->globals&&config.editor->globals->smartSr);
 }
+
+static bool hasFsr4Sr(const ChainGlobalSettings& settings) {
+    return settings.videoSrQuality==kVideoSrFsr4||settings.dualSrQuality==kVideoSrFsr4;
+}
+
+static bool hasFsrSrVersion(const ChainGlobalSettings& settings) {
+    return settings.fsrSrVersion!=FsrSrVersion::Auto||hasFsr4Sr(settings);
+}
+
+static bool configurationHasFsrSrVersion(const ChainConfiguration& config) {
+    return hasFsrSrVersion(config)||(config.editor&&config.editor->globals&&hasFsrSrVersion(*config.editor->globals));
+}
+
+static std::filesystem::path hdrProtectionSidecar(const std::filesystem::path& base) {
+    return std::filesystem::path(base).concat(L".hdr-highlight-protection");
+}
+
+static std::filesystem::path fsrSrVerSidecar(const std::filesystem::path& base) {
+    return std::filesystem::path(base).concat(L".fsr-sr-ver");
+}
+
+// Each format upgrade appends a tag so an older build keeps its own file; after
+// many upgrades the name alone nears NTFS's 255-character limit and the path
+// MAX_PATH. Past that the library and session continue in one short file beside
+// the original, which every later load prefers and every later save reuses.
+static std::filesystem::path compactSidecar(const std::filesystem::path& base) {
+    return std::filesystem::path(base).concat(L".compact");
+}
+static bool sidecarTooLong(const std::filesystem::path& p) {
+    return p.filename().native().size() > 200 || p.native().size() + 5 >= MAX_PATH;
+}
+
+PresetLibrary::PresetLibrary(std::filesystem::path path)
+    : path_(std::move(path)), base_(path_),
+      xessSrPath_(std::filesystem::path(path_).concat(L".xess-sr")),
+      fsrRcasPath_(std::filesystem::path(path_).concat(L".fsr-rcas")),
+      smartSrPath_(std::filesystem::path(path_).concat(L".smart-sr")),
+      nrEditingPath_(std::filesystem::path(path_).concat(L".nr-lab")),
+      legacyNrStackPath_(std::filesystem::path(path_).concat(L".nr-residual-stack")),
+      amdVfgPath_(std::filesystem::path(path_).concat(L".amd-vfg")) {}
 
 bool PresetLibrary::load() {
     error_.clear();
@@ -198,13 +306,18 @@ bool PresetLibrary::load() {
     // DLAA anti-aliasing nodes (library v20, session v15).
     const auto dlaaPath=std::filesystem::path(path_).concat(L".dlaa");
     if(std::filesystem::exists(directDlaa))path_=directDlaa;else if(std::filesystem::exists(dlaaPath))path_=dlaaPath;
-    // v22: 「自动」倍率标记（本地功能；上游的 v21 已是 output-controls）。
+    // v22: "Automatic" magnification flag (native feature; upstream v21 is already output-controls).
     const auto autoFgPath=std::filesystem::path(path_).concat(L".auto-fg");
     const auto controlsPath=std::filesystem::path(path_).concat(L".output-controls");
     if(std::filesystem::exists(directAutoFg))path_=directAutoFg;
     else if(std::filesystem::exists(directControls))path_=directControls;
     else if(std::filesystem::exists(autoFgPath))path_=autoFgPath;
     else if(std::filesystem::exists(controlsPath))path_=controlsPath;
+    // An.output-controls file later saved with the "auto" flag continues as its own.auto-fg sidecar.
+    if(path_.wstring().ends_with(L".output-controls")){
+        const auto upgradedControls=std::filesystem::path(path_).concat(L".auto-fg");
+        if(std::filesystem::exists(upgradedControls))path_=upgradedControls;
+    }
     const auto modesPath=std::filesystem::path(path_).concat(L".exclusion-modes");
     if(std::filesystem::exists(directModes))path_=directModes;
     else if(std::filesystem::exists(modesPath))path_=modesPath;
@@ -220,26 +333,45 @@ bool PresetLibrary::load() {
     if(std::filesystem::exists(xessSrPath_))path_=xessSrPath_;
     if(std::filesystem::exists(fsrRcasPath_))path_=fsrRcasPath_;
     if(std::filesystem::exists(smartSrPath_))path_=smartSrPath_;
+    if(std::filesystem::exists(legacyNrStackPath_))path_=legacyNrStackPath_;
+    if(std::filesystem::exists(nrEditingPath_))path_=nrEditingPath_;
+    if(std::filesystem::exists(amdVfgPath_))path_=amdVfgPath_;
+    if(const auto fsrSrVer=fsrSrVerSidecar(base_);std::filesystem::exists(fsrSrVer))path_=fsrSrVer;
+    if(const auto hdr=hdrProtectionSidecar(base_);std::filesystem::exists(hdr))path_=hdr;
+    if(const auto compact=compactSidecar(base_);std::filesystem::exists(compact))path_=compact;
     if (!std::filesystem::exists(path_)) return true;
     std::error_code ec;
     const auto size = std::filesystem::file_size(path_, ec);
-    if (ec || size > kMaxPresetBytes) { corrupt_ = true; error_ = L"预设库文件过大，原文件保留"; return false; }
+    if (ec || size > kMaxPresetBytes) { corrupt_ = true; error_ = L"The preset library file is too large; the original file is kept"; return false; }
     std::ifstream f(path_, std::ios::binary);
-    if (!f) { corrupt_ = true; error_ = L"预设库无法读取，原文件保留"; return false; }
+    if (!f) { corrupt_ = true; error_ = L"The preset library cannot be read; the original file is kept"; return false; }
     const std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     std::vector<PresetEntry> loaded;
     std::wstring def, parseError;
     if (!parse(data, loaded, def, parseError)) {
         corrupt_ = true;
-        error_ = parseError.empty() ? L"预设库损坏或版本不支持；原文件已保留，禁止覆盖" : parseError;
+        error_ = parseError.empty() ? L"The preset library is damaged or an unsupported version; the original file is kept and not overwritten" : parseError;
         return false;
     }
     // The file's own presets replace the built-ins; built-ins are re-added so a
     // user who deleted nothing always sees them.
     entries_ = std::move(loaded);
     defaultName_ = def;
+    // Built-in names used to be Simplified Chinese. Rename saved copies so the
+    // list stays in English and does not grow a second set of the same presets.
+    auto renameLegacy = [](std::wstring& name) {
+        auto is = [](const std::wstring& value, std::initializer_list<wchar_t> points) {
+            return value.size() == points.size() && std::equal(points.begin(), points.end(), value.begin());
+        };
+        if (is(name, {0x539F, 0x753B})) name = L"Original";
+        else if (is(name, {0x6D41, 0x7545})) name = L"Smooth";
+        else if (is(name, {0x5747, 0x8861})) name = L"Balanced";
+        else if (is(name, {0x6781, 0x81F4})) name = L"Ultimate";
+    };
+    for (auto& entry : entries_) renameLegacy(entry.name);
+    renameLegacy(defaultName_);
     addBuiltins();
-    for (auto& entry : entries_) entry.builtin = entry.builtin || (entry.name == L"原画" || entry.name == L"流畅" || entry.name == L"均衡" || entry.name == L"极致");
+    for (auto& entry : entries_) entry.builtin = entry.builtin || (entry.name == L"Original" || entry.name == L"Smooth" || entry.name == L"Balanced" || entry.name == L"Ultimate");
     if (!includeBuiltins_) {
         const bool defaultWasBuiltin = std::any_of(entries_.begin(), entries_.end(), [this](const auto& e) {
             return e.builtin && e.name == defaultName_;
@@ -252,45 +384,45 @@ bool PresetLibrary::load() {
 
 bool PresetLibrary::exportEntry(size_t index, const std::filesystem::path& target) {
     error_.clear();
-    if (index >= entries_.size()) { error_ = L"预设不存在"; return false; }
+    if (index >= entries_.size()) { error_ = L"The preset does not exist"; return false; }
     auto entry = entries_[index];
     entry.builtin = false;
     const auto data = encodeEntries({entry}, L"");
     std::vector<PresetEntry> checked;
     std::wstring def;
     if (!parse(data, checked, def, error_) || checked.size() != 1) {
-        if (error_.empty()) error_ = L"预设无法编码";
+        if (error_.empty()) error_ = L"The preset cannot be encoded";
         return false;
     }
     std::error_code ec;
     const auto temp = std::filesystem::path(target).concat(L".tmp");
     {
         std::ofstream f(temp, std::ios::binary | std::ios::trunc);
-        if (!f || !(f << data) || !f.flush()) { error_ = L"导出文件无法写入"; return false; }
+        if (!f || !(f << data) || !f.flush()) { error_ = L"The export file cannot be written"; return false; }
     }
     std::filesystem::rename(temp, target, ec);
-    if (ec) { std::filesystem::remove(temp, ec); error_ = L"导出文件无法替换"; return false; }
+    if (ec) { std::filesystem::remove(temp, ec); error_ = L"The export file cannot be replaced"; return false; }
     return true;
 }
 
 bool PresetLibrary::importFile(const std::filesystem::path& source, std::wstring& nameOut) {
     error_.clear();
-    if (corrupt_) { error_ = L"预设库损坏，已拒绝导入"; return false; }
+    if (corrupt_) { error_ = L"The preset library is damaged; import refused"; return false; }
     std::error_code ec;
     const auto size = std::filesystem::file_size(source, ec);
-    if (ec || size == 0 || size > kMaxPresetBytes) { error_ = L"预设文件为空或过大"; return false; }
+    if (ec || size == 0 || size > kMaxPresetBytes) { error_ = L"The preset file is empty or too large"; return false; }
     std::ifstream f(source, std::ios::binary);
-    if (!f) { error_ = L"预设文件无法读取"; return false; }
+    if (!f) { error_ = L"The preset file cannot be read"; return false; }
     const std::string data((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     std::vector<PresetEntry> loaded;
     std::wstring def, parseError;
     if (!parse(data, loaded, def, parseError) || loaded.empty()) {
-        error_ = parseError.empty() ? L"不是 Veyra 预设文件" : parseError;
+        error_ = parseError.empty() ? L"Not a Veyra preset file" : parseError;
         return false;
     }
     auto entry = loaded.front();
     entry.builtin = false;
-    const std::wstring base = entry.name.empty() ? std::wstring(L"导入的预设") : entry.name;
+    const std::wstring base = entry.name.empty() ? std::wstring(L"Imported preset") : entry.name;
     auto taken = [this](const std::wstring& n) {
         return std::any_of(entries_.begin(), entries_.end(), [&n](const auto& e) { return e.name == n; });
     };
@@ -302,7 +434,7 @@ bool PresetLibrary::importFile(const std::filesystem::path& source, std::wstring
 }
 
 bool PresetLibrary::save() {
-    if (corrupt_) { error_ = L"预设库损坏，已拒绝覆盖原文件"; return false; }
+    if (corrupt_) { error_ = L"The preset library is damaged; overwriting the original file was refused"; return false; }
     const auto data = serialize();
     std::vector<PresetEntry> checked;
     std::wstring checkedDefault;
@@ -311,18 +443,29 @@ bool PresetLibrary::save() {
     // Opting into a new model must leave the older build's library intact.
     // v14 (anti-aliasing nodes, chains past 16 nodes) and v15 (beauty nodes) get their own files too.
     // v16 (three-step SR) as well.
-    // v22 (「自动」倍率标记, local) gets its own file; v21 is upstream's output-controls.
-    const bool smartSidecar=path_==smartSrPath_;
-    const bool upgradeSmart=!smartSidecar&&data.starts_with("VEYRA_PRESET_LIBRARY 29\n");
+    // v22 ("auto" magnification flag, local) gets its own file; v21 is upstream's output-controls.
+    // Once in the compact file, stay there: no further tags or upgrade copies.
+    const auto fsrSrVerPath = fsrSrVerSidecar(base_);
+    const bool compactFile=path_==compactSidecar(base_);
+    const bool hdrSidecar=path_==hdrProtectionSidecar(base_);
+    const bool fsrSrVerSidecarActive=hdrSidecar||path_==fsrSrVerPath;
+    const bool amdVfgSidecar=fsrSrVerSidecarActive||path_==amdVfgPath_;
+    const bool nrEditingSidecar=amdVfgSidecar||path_==nrEditingPath_;
+    const bool smartSidecar=nrEditingSidecar||path_==smartSrPath_;
+    const bool upgradeHdr=!compactFile&&!hdrSidecar&&data.starts_with("VEYRA_PRESET_LIBRARY 34\n");
+    const bool upgradeFsrSrVer=!compactFile&&!fsrSrVerSidecarActive&&data.starts_with("VEYRA_PRESET_LIBRARY 33\n");
+    const bool upgradeAmdVfg=!compactFile&&!amdVfgSidecar&&data.starts_with("VEYRA_PRESET_LIBRARY 32\n");
+    const bool upgradeNrEditing=!compactFile&&!nrEditingSidecar&&data.starts_with("VEYRA_PRESET_LIBRARY 31\n");
+    const bool upgradeSmart=!compactFile&&!smartSidecar&&data.starts_with("VEYRA_PRESET_LIBRARY 29\n");
     const bool rcasSidecar=smartSidecar||path_==fsrRcasPath_;
     const bool srSidecar=rcasSidecar||path_==xessSrPath_;
-    const bool upgradeRcas=!rcasSidecar&&data.starts_with("VEYRA_PRESET_LIBRARY 28\n");
-    const bool upgradeXessSr=!srSidecar&&data.starts_with("VEYRA_PRESET_LIBRARY 27\n");
+    const bool upgradeRcas=!compactFile&&!rcasSidecar&&data.starts_with("VEYRA_PRESET_LIBRARY 28\n");
+    const bool upgradeXessSr=!compactFile&&!srSidecar&&data.starts_with("VEYRA_PRESET_LIBRARY 27\n");
     const bool denoiseSidecar=path_.wstring().ends_with(L".video-denoise");
-    const bool upgradeDenoise=!srSidecar&&!denoiseSidecar&&data.starts_with("VEYRA_PRESET_LIBRARY 26\n");
+    const bool upgradeDenoise=!compactFile&&!srSidecar&&!denoiseSidecar&&data.starts_with("VEYRA_PRESET_LIBRARY 26\n");
     const bool separate=srSidecar||denoiseSidecar||path_.wstring().ends_with(L".fg-options");
-    const bool upgrade=!separate && data.starts_with("VEYRA_PRESET_LIBRARY 25\n");
-    if(!separate&&!upgradeSmart&&!upgrade&&!upgradeDenoise&&!upgradeXessSr&&!upgradeRcas&&!path_.wstring().ends_with(L".exclusion-modes")&&
+    const bool upgrade=!compactFile&&!separate&&data.starts_with("VEYRA_PRESET_LIBRARY 25\n");
+    if(!compactFile&&!separate&&!upgradeHdr&&!upgradeFsrSrVer&&!upgradeAmdVfg&&!upgradeNrEditing&&!upgradeSmart&&!upgrade&&!upgradeDenoise&&!upgradeXessSr&&!upgradeRcas&&!path_.wstring().ends_with(L".exclusion-modes")&&
        !path_.wstring().ends_with(L".half-rate-variants")){
     if(data.starts_with("VEYRA_PRESET_LIBRARY 22")&&!path_.wstring().ends_with(L".auto-fg"))path_=std::filesystem::path(path_).concat(L".auto-fg");
     if(data.starts_with("VEYRA_PRESET_LIBRARY 21")&&!path_.wstring().ends_with(L".output-controls"))path_=std::filesystem::path(path_).concat(L".output-controls");
@@ -372,22 +515,29 @@ bool PresetLibrary::save() {
     } // .auto-fg / .output-controls own subsequent edits.
     }
     auto destination=path_;
-    if(upgradeSmart)destination=smartSrPath_;
-    else if(upgradeRcas)destination=fsrRcasPath_;
-    else if(upgradeXessSr)destination=xessSrPath_;
-    else if(upgradeDenoise)destination+=L".video-denoise";
-    else if(upgrade)destination+=L".fg-options";
+    if(!compactFile){
+        if(upgradeHdr)destination=hdrProtectionSidecar(base_);
+        else if(upgradeFsrSrVer)destination=fsrSrVerPath;
+        else if(upgradeAmdVfg)destination=amdVfgPath_;
+        else if(upgradeNrEditing)destination=nrEditingPath_;
+        else if(upgradeSmart)destination=smartSrPath_;
+        else if(upgradeRcas)destination=fsrRcasPath_;
+        else if(upgradeXessSr)destination=xessSrPath_;
+        else if(upgradeDenoise)destination+=L".video-denoise";
+        else if(upgrade)destination+=L".fg-options";
+        if(sidecarTooLong(destination))destination=compactSidecar(base_);
+    }
     std::error_code ec;
     std::filesystem::create_directories(destination.parent_path(), ec);
     const auto temporary=std::filesystem::path(destination).concat(L".tmp");
     HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) { error_ = L"预设库写入失败"; return false; }
+    if (file == INVALID_HANDLE_VALUE) { error_ = L"Could not write the preset library"; return false; }
     DWORD written = 0;
     const bool ok = WriteFile(file, data.data(), DWORD(data.size()), &written, nullptr) && written == data.size() && FlushFileBuffers(file);
     CloseHandle(file);
     if (!ok || !MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         std::filesystem::remove(temporary, ec);
-        error_ = ok ? L"预设库替换失败" : L"预设库写入失败";
+        error_ = ok ? L"Could not replace the preset library" : L"Could not write the preset library";
         return false;
     }
     path_=std::move(destination);
@@ -395,25 +545,25 @@ bool PresetLibrary::save() {
 }
 
 bool PresetLibrary::put(const PresetEntry& entry, bool replace) {
-    if (!nameOk(entry.name)) { error_ = L"预设名称非法"; return false; }
+    if (!nameOk(entry.name)) { error_ = L"Invalid preset name"; return false; }
     const auto found = std::find_if(entries_.begin(), entries_.end(), [&](const PresetEntry& e) { return e.name == entry.name; });
     if (found != entries_.end()) {
-        if (!replace) { error_ = L"同名预设已存在"; return false; }
-        if (found->builtin) { error_ = L"内置预设不能覆盖，请换一个名称"; return false; }
+        if (!replace) { error_ = L"A preset with this name already exists"; return false; }
+        if (found->builtin) { error_ = L"Built-in presets cannot be overwritten; use another name"; return false; }
         const auto before = *found; *found = entry;
         if (save()) return true;
         *found = before; return false;
     }
-    if (entries_.size() >= 64) { error_ = L"预设数量已达上限"; return false; }
+    if (entries_.size() >= 64) { error_ = L"The preset limit has been reached"; return false; }
     entries_.push_back(entry);
     if (save()) return true;
     entries_.pop_back(); return false;
 }
 
 bool PresetLibrary::rename(size_t index, std::wstring name) {
-    if (index >= entries_.size() || entries_[index].builtin) { error_ = L"内置预设不能改名"; return false; }
-    if (!nameOk(name)) { error_ = L"预设名称非法"; return false; }
-    if (std::any_of(entries_.begin(), entries_.end(), [&](const PresetEntry& e) { return e.name == name; })) { error_ = L"同名预设已存在"; return false; }
+    if (index >= entries_.size() || entries_[index].builtin) { error_ = L"Built-in presets cannot be renamed"; return false; }
+    if (!nameOk(name)) { error_ = L"Invalid preset name"; return false; }
+    if (std::any_of(entries_.begin(), entries_.end(), [&](const PresetEntry& e) { return e.name == name; })) { error_ = L"A preset with this name already exists"; return false; }
     const auto oldDefault = defaultName_;
     const auto oldName = entries_[index].name;
     if (defaultName_ == oldName) defaultName_ = name;
@@ -426,7 +576,7 @@ bool PresetLibrary::rename(size_t index, std::wstring name) {
 
 bool PresetLibrary::duplicate(size_t index) {
     if (index >= entries_.size()) return false;
-    if (entries_.size() >= 64) { error_ = L"预设数量已达上限"; return false; }
+    if (entries_.size() >= 64) { error_ = L"The preset limit has been reached"; return false; }
     PresetEntry copy = entries_[index];
     copy.builtin = false;
     for (int n = 2; n < 100; ++n) {
@@ -441,7 +591,7 @@ bool PresetLibrary::duplicate(size_t index) {
 
 bool PresetLibrary::erase(size_t index) {
     if (index >= entries_.size()) return false;
-    if (entries_[index].builtin) { error_ = L"内置预设不能删除；可以复制后修改"; return false; }
+    if (entries_[index].builtin) { error_ = L"Built-in presets cannot be deleted; copy one and edit it"; return false; }
     const auto oldDefault = defaultName_;
     const auto removed = entries_[index];
     if (defaultName_ == entries_[index].name) defaultName_.clear();
@@ -490,7 +640,13 @@ void PresetLibrary::apply(const PresetEntry& entry, EnhancementSettings& setting
     applyRenderingPreset(entry,settings);
     const auto keepAudioSync = settings.audioSync;
     const auto keepAudioOffset = settings.audioOffsetMs;
-    if (entry.contents & presetContentMask(PresetContent::Chain)) fromChain(entry.chain, settings);
+    if (entry.contents & presetContentMask(PresetContent::Chain)) {
+        fromChain(entry.chain, settings);
+        if (entry.builtin && !entry.globals) {
+            if (entry.name == L"Smooth") settings.srTarget = pipeline::SrTarget::Qhd;
+            else if (entry.name == L"Balanced" || entry.name == L"Ultimate") settings.srTarget = pipeline::SrTarget::Uhd4K;
+        }
+    }
     if (entry.contents & presetContentMask(PresetContent::Color)) {
         auto colors = settings;
         fromChain(entry.chain, colors);
@@ -505,7 +661,7 @@ void PresetLibrary::apply(const PresetEntry& entry, EnhancementSettings& setting
     if (entry.contents & presetContentMask(PresetContent::FrameGeneration)) {
         settings.multiplier = std::max(1u, entry.fg.multiplier);
         settings.frameGenerationBackend = entry.fg.backend;
-        settings.vfgQuality = entry.fg.vfgQuality;
+        settings.vfgQuality = entry.fg.backend == FrameGenerationBackend::AmdVfg ? keepQuality : entry.fg.vfgQuality;
     } else {
         settings.multiplier = keepMultiplier;
         settings.frameGenerationBackend = keepBackend;
@@ -521,7 +677,7 @@ void PresetLibrary::apply(const PresetEntry& entry, EnhancementSettings& setting
     if (entry.flow) {
         if (entry.contents & presetContentMask(PresetContent::Flow)) entry.flow->apply(settings);
         else keepFlow.apply(settings);
-    }
+    } else settings.nvidiaFlowGrid = keepFlow.nvidiaGrid;
 }
 
 bool PresetLibrary::matchesChain(const EffectChain& saved,const EffectChain& current) {
@@ -545,8 +701,8 @@ bool PresetLibrary::matchesChain(const EffectChain& saved,const EffectChain& cur
 }
 ChainValidation PresetLibrary::applyToChain(const PresetEntry& entry, EffectChain& chain,
                                            EnhancementSettings& settings) {
-    if (entry.kind != chain.mode) return {false, "预设编辑模式不匹配"};
-    if (entry.contents & ~kPresetAllContent) return {false, "预设内容类型无效"};
+    if (entry.kind != chain.mode) return {false, "Preset edit mode mismatch"};
+    if (entry.contents & ~kPresetAllContent) return {false, "Invalid preset content type"};
     if (const auto v = validateChain(chain); !v.accepted) return v;
     if (const auto v = validateChain(entry.chain); !v.accepted) return v;
     const bool hasChain = (entry.contents & presetContentMask(PresetContent::Chain)) != 0;
@@ -575,7 +731,7 @@ ChainValidation PresetLibrary::applyToChain(const PresetEntry& entry, EffectChai
             }
         }
         const auto needed = next.nodeCount - next.countOf(EffectType::Color) + colors.size();
-        if (needed > kMaxChainNodes) return {false, "合并后的节点数量超出上限"};
+        if (needed > kMaxChainNodes) return {false, "The merged node count exceeds the limit"};
         auto arranged = next;
         arranged.nodes = {}; arranged.nodeCount = 0;
         size_t colorIndex = 0;
@@ -606,7 +762,7 @@ ChainValidation PresetLibrary::applyToChain(const PresetEntry& entry, EffectChai
         if (hasFg || !fg || fg->enabled) {
             if (!hasFg) next.fgMultiplier = chain.fgMultiplier;
             if (!fg && nextSettings.multiplier > 1) {
-                if (next.nodeCount == kMaxChainNodes) return {false, "合并后无法添加补帧节点"};
+                if (next.nodeCount == kMaxChainNodes) return {false, "Cannot add a frame generation node after merging"};
                 fg = &next.nodes[next.nodeCount++];
                 *fg = {}; fg->type = EffectType::FrameGeneration;
             }
@@ -616,7 +772,7 @@ ChainValidation PresetLibrary::applyToChain(const PresetEntry& entry, EffectChai
     }
     if (const auto v = validateChain(next); !v.accepted) return v;
     if (hasChain || hasColor) fromChain(next, nextSettings);
-    if (!nextSettings.validate().empty()) return {false, "预设参数无效"};
+    if (!nextSettings.validate().empty()) return {false, "Invalid preset settings"};
     chain = next; settings = nextSettings;
     return {};
 }
@@ -624,12 +780,12 @@ ChainValidation PresetLibrary::applyToChain(const PresetEntry& entry, EffectChai
 ChainValidation PresetLibrary::applyToEditor(const PresetEntry& entry, NodeEditorDocument& document,
                                             EnhancementSettings& settings) {
     if (entry.kind != ChainMode::Node || document.nodes.mode != ChainMode::Node)
-        return {false, "预设编辑模式不匹配"};
-    if (entry.contents & ~kPresetAllContent) return {false, "预设内容类型无效"};
+        return {false, "Preset edit mode mismatch"};
+    if (entry.contents & ~kPresetAllContent) return {false, "Invalid preset content type"};
     if (auto v = document.layout.validate(document.nodes); !v.accepted) return v;
     if (auto v = validateChain(entry.chain); !v.accepted) return v;
     if (entry.nodeConfiguration && (!entry.nodeConfiguration->valid() || entry.nodeConfiguration->chain != entry.chain))
-        return {false, "预设编辑快照无效"};
+        return {false, "Invalid preset edit snapshot"};
     auto next = std::make_unique<NodeEditorDocument>(document);
     auto& nodes = next->nodes; auto& layout = next->layout;
     auto values = settings;
@@ -637,6 +793,9 @@ ChainValidation PresetLibrary::applyToEditor(const PresetEntry& entry, NodeEdito
     const auto keepFlow = PresetFlowSettings::capture(values);
     const auto keepFgBackend = values.frameGenerationBackend;
     const auto keepVfgQuality = values.vfgQuality;
+    const auto keepAmdVfgFlow = values.amdVfgFlowResolution;
+    const auto keepVfgFlow = values.vfgFlowResolution;
+    const auto keepVfgHighFlow = values.vfgHighFlowResolution;
     if ((entry.contents & presetContentMask(PresetContent::Chain)) && entry.nodeConfiguration) {
         const auto& saved = *entry.nodeConfiguration;
         if (saved.editor) *next = *saved.editor;
@@ -700,7 +859,7 @@ ChainValidation PresetLibrary::applyToEditor(const PresetEntry& entry, NodeEdito
     } else {
         const auto append = [&](ChainNode node, uint32_t after, bool attach) -> ChainValidation {
             if (nodes.nodeCount >= kMaxChainNodes || layout.nextId == (std::numeric_limits<uint32_t>::max)())
-                return {false, "节点容量或标识已耗尽"};
+                return {false, "Node capacity or IDs exhausted"};
             const uint32_t index = nodes.nodeCount++, id = layout.nextId++;
             // New slots are placed below existing cards, not on top of them.
             for (uint32_t i = 0; i < index; ++i)
@@ -765,11 +924,18 @@ ChainValidation PresetLibrary::applyToEditor(const PresetEntry& entry, NodeEdito
         while (end > NodeGraphLayout::Output) end = layout.next[size_t(layout.indexOf(nodes, end))];
         if (end != NodeGraphLayout::Input) return projected;
     }
+    values.amdVfgFlowResolution = keepAmdVfgFlow;
+    if ((entry.contents & presetContentMask(PresetContent::FrameGeneration)) &&
+        entry.fg.backend == FrameGenerationBackend::AmdVfg) {
+        values.vfgQuality = keepVfgQuality;
+        values.vfgFlowResolution = keepVfgFlow;
+        values.vfgHighFlowResolution = keepVfgHighFlow;
+    }
     applyRenderingPreset(entry,values);
     if (entry.flow) {
         if (entry.contents & presetContentMask(PresetContent::Flow)) entry.flow->apply(values);
         else keepFlow.apply(values);
-    }
+    } else values.nvidiaFlowGrid = keepFlow.nvidiaGrid;
     if (next->globals || ChainGlobalSettings::capture(values) != ChainGlobalSettings::capture(settings))
         next->globals = ChainGlobalSettings::capture(values);
     auto contract = std::make_unique<ChainConfiguration>(ChainConfiguration::capture(*runtime, values));
@@ -778,7 +944,7 @@ ChainValidation PresetLibrary::applyToEditor(const PresetEntry& entry, NodeEdito
     // still DLSS 6X. Never validate that accidental flat-settings combination.
     // The document contract checks every detached node against draft globals.
     auto projectedValues = values; fromChain(*runtime, projectedValues);
-    if (!contract->valid() || !projectedValues.validate().empty()) return {false, "预设节点参数无效"};
+    if (!contract->valid() || !projectedValues.validate().empty()) return {false, "Invalid preset node settings"};
     document = *next; settings = values; return {};
 }
 
@@ -796,7 +962,13 @@ bool PresetLibrary::importLegacy(const std::vector<PresetEntry>& incoming) {
 }
 
 std::string PresetLibrary::serialize() const {
-    return encodeEntries(entries_, defaultName_);
+    const auto fsrSrVerPath = fsrSrVerSidecar(base_);
+    const bool hasNrSidecar=path_==legacyNrStackPath_||path_==nrEditingPath_;
+    const int minimumVersion = path_ == hdrProtectionSidecar(base_) ? kHdrProtectionPresetVersion
+        : path_ == fsrSrVerPath ? kFsrSrVersionPresetVersion
+        : path_ == amdVfgPath_ ? kAmdVfgPresetVersion
+        : hasNrSidecar ? kNrEditingPresetVersion : 1;
+    return encodeEntries(entries_, defaultName_, minimumVersion);
 }
 
 std::string PresetLibrary::encodeEntries(const std::vector<PresetEntry>& entries_, const std::wstring& defaultName_, int minimumVersion) {
@@ -818,11 +990,11 @@ std::string PresetLibrary::encodeEntries(const std::vector<PresetEntry>& entries
     });
     const bool rendering=std::any_of(entries_.begin(),entries_.end(),[](const auto& e){return e.globals.has_value();});
     const bool vfg=std::any_of(entries_.begin(),entries_.end(),[](const auto& e){
-        if((e.fg.backend==FrameGenerationBackend::Vfg||e.fg.backend==FrameGenerationBackend::Anr||e.fg.backend==FrameGenerationBackend::AmdFrc||e.fg.backend==FrameGenerationBackend::Rife)||e.fg.vfgQuality!=1||
-           (e.globals&&((e.globals->fgBackend==FrameGenerationBackend::Vfg||e.globals->fgBackend==FrameGenerationBackend::Anr||e.globals->fgBackend==FrameGenerationBackend::AmdFrc||e.globals->fgBackend==FrameGenerationBackend::Rife)||e.globals->vfgQuality!=1)))return true;
+        if((e.fg.backend==FrameGenerationBackend::Vfg||e.fg.backend==FrameGenerationBackend::Anr||e.fg.backend==FrameGenerationBackend::AmdFrc||e.fg.backend==FrameGenerationBackend::Rife||e.fg.backend==FrameGenerationBackend::AmdVfg)||e.fg.vfgQuality!=1||
+           (e.globals&&((e.globals->fgBackend==FrameGenerationBackend::Vfg||e.globals->fgBackend==FrameGenerationBackend::Anr||e.globals->fgBackend==FrameGenerationBackend::AmdFrc||e.globals->fgBackend==FrameGenerationBackend::Rife||e.globals->fgBackend==FrameGenerationBackend::AmdVfg)||e.globals->vfgQuality!=1)))return true;
         if(!e.nodeConfiguration)return false;const auto& c=*e.nodeConfiguration;
-        return (c.fgBackend==FrameGenerationBackend::Vfg||c.fgBackend==FrameGenerationBackend::Anr||c.fgBackend==FrameGenerationBackend::AmdFrc||c.fgBackend==FrameGenerationBackend::Rife)||c.vfgQuality!=1||
-            (c.editor&&c.editor->globals&&((c.editor->globals->fgBackend==FrameGenerationBackend::Vfg||c.editor->globals->fgBackend==FrameGenerationBackend::Anr||c.editor->globals->fgBackend==FrameGenerationBackend::AmdFrc||c.editor->globals->fgBackend==FrameGenerationBackend::Rife)||c.editor->globals->vfgQuality!=1));
+        return (c.fgBackend==FrameGenerationBackend::Vfg||c.fgBackend==FrameGenerationBackend::Anr||c.fgBackend==FrameGenerationBackend::AmdFrc||c.fgBackend==FrameGenerationBackend::Rife||c.fgBackend==FrameGenerationBackend::AmdVfg)||c.vfgQuality!=1||
+            (c.editor&&c.editor->globals&&((c.editor->globals->fgBackend==FrameGenerationBackend::Vfg||c.editor->globals->fgBackend==FrameGenerationBackend::Anr||c.editor->globals->fgBackend==FrameGenerationBackend::AmdFrc||c.editor->globals->fgBackend==FrameGenerationBackend::Rife||c.editor->globals->fgBackend==FrameGenerationBackend::AmdVfg)||c.editor->globals->vfgQuality!=1));
     });
     const bool correction=std::any_of(entries_.begin(),entries_.end(),[](const auto& e){
         for(unsigned i=0;i<e.chain.nodeCount;++i)if(e.chain.nodes[i].nr.residual.extendedSchema())return true;
@@ -922,7 +1094,27 @@ std::string PresetLibrary::encodeEntries(const std::vector<PresetEntry>& entries
     const bool smart=std::any_of(entries_.begin(),entries_.end(),[](const auto& e){
         return (e.globals&&e.globals->smartSr)||(e.nodeConfiguration&&configurationHasSmartSr(*e.nodeConfiguration));
     });
-    const int version=std::max(minimumVersion, smart?29:rcas?28:xessSr?27:denoise?26:(individualModes||originalHalfRate||rife)?25:outputControls?21:dlaa?20:anySr?19:videoAi?18:dual?17:srStage?16:beauty?15:effects?14:nrModel?13:dlss?12:tuning?11:flow?10:correctionExtended?9:correction?8:vfg?7:rendering?6:globals?5:editor?4:layerSizes?3:multi?2:1);
+    const bool fsrSrVer=std::any_of(entries_.begin(),entries_.end(),[](const auto& e){
+        return (e.globals&&hasFsrSrVersion(*e.globals))||(e.nodeConfiguration&&configurationHasFsrSrVersion(*e.nodeConfiguration));
+    });
+    const bool amdVfg=std::any_of(entries_.begin(),entries_.end(),[](const auto& e){
+        const auto usesAmdVfg=[](const auto& config) {
+            return config.fgBackend == FrameGenerationBackend::AmdVfg ||
+                config.amdVfgFlowResolution != kDefaultVfgFlowResolution;
+        };
+        return e.fg.backend==FrameGenerationBackend::AmdVfg||(e.globals&&usesAmdVfg(*e.globals))||
+            (e.nodeConfiguration&&(usesAmdVfg(*e.nodeConfiguration)||(e.nodeConfiguration->editor&&
+                e.nodeConfiguration->editor->globals&&usesAmdVfg(*e.nodeConfiguration->editor->globals))));
+    });
+    const bool nrEditing=std::any_of(entries_.begin(),entries_.end(),[](const auto& entry){
+        return entry.color.afterNr||hasNrLayerEditing(entry.chain)||(entry.globals&&hasNrEditingGlobals(*entry.globals))||
+            (entry.flow&&entry.flow->nvidiaGrid!=kDefaultNvidiaFlowGrid)||
+            (entry.nodeConfiguration&&hasNrEditing(*entry.nodeConfiguration));
+    });
+    const bool hdrProtection=std::any_of(entries_.begin(),entries_.end(),[](const auto& entry){
+        return hasHdrProtection(entry.chain)||(entry.nodeConfiguration&&configurationHasHdrProtection(*entry.nodeConfiguration));
+    });
+    const int version=std::max(minimumVersion, hdrProtection?kHdrProtectionPresetVersion:fsrSrVer?kFsrSrVersionPresetVersion:amdVfg?kAmdVfgPresetVersion:nrEditing?kNrEditingPresetVersion:smart?29:rcas?28:xessSr?27:denoise?26:(individualModes||originalHalfRate||rife)?25:outputControls?21:dlaa?20:anySr?19:videoAi?18:dual?17:srStage?16:beauty?15:effects?14:nrModel?13:dlss?12:tuning?11:flow?10:correctionExtended?9:correction?8:vfg?7:rendering?6:globals?5:editor?4:layerSizes?3:multi?2:1);
     o << "VEYRA_PRESET_LIBRARY " << version << '\n' << std::quoted(utf8(defaultName_)) << ' ' << entries_.size() << '\n';
     for (const auto& e : entries_) {
         o << std::quoted(utf8(e.name)) << ' ' << std::quoted(utf8(e.note)) << ' '
@@ -951,8 +1143,13 @@ std::string PresetLibrary::encodeEntries(const std::vector<PresetEntry>& entries
             if(version>=3)o<<int(n.nr.sizePolicy)<<' ';
             if(version>=8){writeNrCorrection(o,n.nr.residual.correction,version>=9);o<<' ';}
             if(version>=13)o<<n.nr.model.performance<<' ';
+            if(version>=kNrEditingPresetVersion&&n.type==EffectType::NrEnhance){
+                writeNrFineTune(o,n.nr.residual.fineTune);
+                o<<' '<<n.nr.residualStack<<' '<<n.nr.stackStrength<<' '<<n.nr.stackLimit<<' '<<n.nr.stackDetail<<' ';
+                if(version>=kHdrProtectionPresetVersion)o<<n.nr.model.hdrHighlightProtection<<' ';
+            }
             if (version>=2 && n.type == EffectType::Color) {
-                writeColorSettings(o, n.color, utf8(n.color.lutNameString()));
+                writeColorSettings(o, n.color, utf8(n.color.lutNameString()), version>=kNrEditingPresetVersion);
                 o << ' ';
             }
             if (version>=14 && n.type == EffectType::AntiAliasing) {
@@ -969,7 +1166,7 @@ std::string PresetLibrary::encodeEntries(const std::vector<PresetEntry>& entries
         }
         if (version >= 15) { writeBeautyDetection(o, e.chain.beautyDetection); o << ' '; }
         o << ' ';
-        writeColorSettings(o, e.color, utf8(e.color.lutNameString()));
+        writeColorSettings(o, e.color, utf8(e.color.lutNameString()), version>=kNrEditingPresetVersion);
         if (version >= 4) {
             o << ' ' << e.nodeConfiguration.has_value();
             if (e.nodeConfiguration) {
@@ -981,11 +1178,15 @@ std::string PresetLibrary::encodeEntries(const std::vector<PresetEntry>& entries
         }
         if(version>=6){
             o<<' '<<e.globals.has_value();
-            if(e.globals){const auto& g=*e.globals;o<<' '<<int(g.srTarget)<<' '<<g.videoSrQuality<<' '<<int(g.fgBackend)<<' '<<int(g.flow)<<' '<<int(g.opticalFlowBackend)<<' '<<g.amdFlowHalfResolution<<' '<<int(g.nrPolicy);writeRendering(o,g,version>=7,version>=11,version>=12,version>=16,version>=17,version>=28,version>=29);}
+            if(e.globals){const auto& g=*e.globals;o<<' '<<int(g.srTarget)<<' '<<g.videoSrQuality<<' '<<int(g.fgBackend)<<' '<<int(g.flow)<<' '<<int(g.opticalFlowBackend)<<' '<<g.amdFlowHalfResolution<<' '<<int(g.nrPolicy);writeRendering(o,g,version>=7,version>=11,version>=12,version>=16,version>=17,version>=28,version>=29,version>=kNrEditingPresetVersion,version>=kAmdVfgPresetVersion,version>=kFsrSrVersionPresetVersion);}
         }
         if(version>=10){
             o<<' '<<e.flow.has_value();
-            if(e.flow){const auto& f=*e.flow;o<<' '<<int(f.backend)<<' '<<int(f.quality)<<' '<<f.amdHalfResolution<<' '<<int(f.content);}
+            if(e.flow){
+                const auto& f=*e.flow;
+                o<<' '<<int(f.backend)<<' '<<int(f.quality)<<' '<<f.amdHalfResolution<<' '<<int(f.content);
+                if(f.nvidiaGrid!=kDefaultNvidiaFlowGrid)o<<" @nvof-grid "<<f.nvidiaGrid;
+            }
         }
         o << '\n';
     }
@@ -995,7 +1196,7 @@ std::string PresetLibrary::encodeEntries(const std::vector<PresetEntry>& entries
 bool PresetLibrary::parse(const std::string& data, std::vector<PresetEntry>& out, std::wstring& def, std::wstring& error,
                           bool* migrated, bool preserveLegacy, int maxVersion) {
     if (migrated) *migrated = false;
-    if (data.size() > kMaxPresetBytes) { error = L"预设库超过 2 MiB"; return false; }
+    if (data.size() > kMaxPresetBytes) { error = L"The preset library exceeds 2 MiB"; return false; }
     std::istringstream in(data);
     in.imbue(std::locale::classic());
     std::string magic, quoted;
@@ -1003,27 +1204,27 @@ bool PresetLibrary::parse(const std::string& data, std::vector<PresetEntry>& out
     size_t count = 0;
     // v23 adds region modes and the standalone v24 adds cadence value 6.
     // v25 combines both layouts and adds RIFE as a provider.
-    const int allowedVersion=maxVersion>0?std::min(maxVersion,29):29;
+    const int allowedVersion=maxVersion>0?std::min(maxVersion,kHdrProtectionPresetVersion):kHdrProtectionPresetVersion;
     if (!(in >> magic >> version) || magic != "VEYRA_PRESET_LIBRARY" || version < 1 || version > allowedVersion) {
-        error = L"预设库格式或版本不支持"; return false;
+        error = L"Preset library format or version not supported"; return false;
     }
-    if (!(in >> std::quoted(quoted) >> count) || count > 64) { error = L"预设库条目数非法"; return false; }
+    if (!(in >> std::quoted(quoted) >> count) || count > 64) { error = L"Preset library: invalid number of entries"; return false; }
     def = wide(quoted);
     for (size_t i = 0; i < count; ++i) {
         PresetEntry e;
         std::string name, note;
         int kind = 0, builtin = 0, fgBackend = 0, audioSync = 0, chainMode = 0, strict = 0;
         uint32_t nodeCount = 0;
-        if (!(in >> std::quoted(name) >> std::quoted(note) >> kind >> builtin >> e.contents >> e.fg.multiplier >> fgBackend >> audioSync >> e.audioOffsetMs >> nodeCount >> chainMode >> e.chain.fgMultiplier >> strict)) { error = L"预设库头部字段损坏"; return false; }
+        if (!(in >> std::quoted(name) >> std::quoted(note) >> kind >> builtin >> e.contents >> e.fg.multiplier >> fgBackend >> audioSync >> e.audioOffsetMs >> nodeCount >> chainMode >> e.chain.fgMultiplier >> strict)) { error = L"Preset library: header field damaged"; return false; }
         if (kind < 0 || kind > 1 || chainMode < 0 || chainMode > 1 || strict < 0 || strict > 1 ||
             (e.contents & ~(version>=10?kPresetAllContent:kPresetLegacyContent)) ||
-            nodeCount > kMaxChainNodes || e.fg.multiplier < 1 || e.fg.multiplier > (version>=7?8u:6u)) { error = L"预设库字段超出范围"; return false; }
+            nodeCount > kMaxChainNodes || e.fg.multiplier < 1 || e.fg.multiplier > (version>=7?8u:6u)) { error = L"Preset library: field out of range"; return false; }
         if(version>=22){
             int autoFg=0;
-            if(!(in>>autoFg)||autoFg<0||autoFg>1){error=L"预设库自动倍率字段损坏";return false;}
+            if(!(in>>autoFg)||autoFg<0||autoFg>1){error=L"Invalid automatic multiplier field in preset library";return false;}
         }
-        if(version>=7&&!(in>>e.fg.vfgQuality)){error=L"预设库 VFG 质量字段损坏";return false;}
-        if(fgBackend<0||fgBackend>(version>=25?7:version>=7?6:3)){error=L"预设库补帧后端无效";return false;}
+        if(version>=7&&!(in>>e.fg.vfgQuality)){error=L"The preset library has an invalid VFG quality field.";return false;}
+        if(fgBackend<0||fgBackend>(version>=kAmdVfgPresetVersion?8:version>=25?7:version>=7?6:3)){error=L"The preset library has an invalid frame-generation backend.";return false;}
         e.name = wide(name);
         e.note = wide(note);
         e.kind = static_cast<ChainMode>(kind);
@@ -1031,13 +1232,13 @@ bool PresetLibrary::parse(const std::string& data, std::vector<PresetEntry>& out
         e.fg.backend = static_cast<FrameGenerationBackend>(fgBackend);
         EnhancementSettings fgContract;
         fgContract.multiplier=e.fg.multiplier;fgContract.frameGenerationBackend=e.fg.backend;fgContract.vfgQuality=e.fg.vfgQuality;
-        if(!fgContract.validate().empty()){error=L"预设库补帧后端或倍率无效";return false;}
+        if(!fgContract.validate().empty()){error=L"Preset library: invalid frame generation backend or multiplier";return false;}
         e.audioSync = static_cast<AudioSyncMode>(audioSync);
         e.chain.nodeCount = nodeCount;
         e.chain.mode = static_cast<ChainMode>(chainMode);
         e.chain.fgStrictAdmission = strict != 0;
-        if (!nameOk(e.name)) { error = L"预设库里的名称非法"; return false; }
-        if (e.audioOffsetMs < -250 || e.audioOffsetMs > 250) { error = L"预设库音频偏移超出范围"; return false; }
+        if (!nameOk(e.name)) { error = L"Invalid name in the preset library"; return false; }
+        if (e.audioOffsetMs < -250 || e.audioOffsetMs > 250) { error = L"Preset library: audio offset out of range"; return false; }
         for (uint32_t n = 0; n < nodeCount; ++n) {
             ChainNode& node = e.chain.nodes[n];
             int type = 0, enabled = 0, runtime = 0, temporal = 0, lowLatency = 0, protEnabled = 0, hdrEnabled = 0;
@@ -1046,19 +1247,19 @@ bool PresetLibrary::parse(const std::string& data, std::vector<PresetEntry>& out
                   >> node.nr.model.style >> node.nr.model.autoMask >> node.nr.model.uiCorrection
                   >> node.nr.residual.total >> node.nr.residual.darken >> node.nr.residual.brighten
                   >> node.nr.residual.color >> node.nr.residual.luminance
-                  >> runtime >> temporal >> lowLatency >> protEnabled >> node.protection.featherPixels)) { error = L"预设库节点字段损坏"; return false; }
+                  >> runtime >> temporal >> lowLatency >> protEnabled >> node.protection.featherPixels)) { error = L"Preset library: node field damaged"; return false; }
             for (auto& r : node.protection.regions) {
-                if (!(in >> r.left >> r.top >> r.right >> r.bottom)) { error = L"预设库保护区域损坏"; return false; }
+                if (!(in >> r.left >> r.top >> r.right >> r.bottom)) { error = L"Preset library: protected areas damaged"; return false; }
                 if (r.left > r.right) { std::swap(r.left, r.right); r.ellipse = true; }
             }
-            if((version==23||version>=25)&&!readExclusionModes(in,node.protection)){error=L"Invalid exclusion region mode";return false;}
-            if (!(in >> hdrEnabled >> node.videoHdr.contrast >> node.videoHdr.saturation >> node.videoHdr.middleGray >> node.videoHdr.peakNits)) { error = L"预设库 HDR 字段损坏"; return false; }
+            if((version==23||version>=25)&&!readExclusionModes(in,node.protection)){error=L"Preset library: protected areas damaged";return false;}
+            if (!(in >> hdrEnabled >> node.videoHdr.contrast >> node.videoHdr.saturation >> node.videoHdr.middleGray >> node.videoHdr.peakNits)) { error = L"Preset library: HDR field damaged"; return false; }
             if (type < 0 || type >= int(EffectType::Count) || (version < 14 && type >= int(EffectType::AntiAliasing)) ||
                 (version < 21 && type >= int(EffectType::NrStabilizer)) ||
                 (version < 26 && type == int(EffectType::VideoDenoise)) ||
                 enabled < 0 || enabled > 1 || !validNrRuntime(static_cast<NrRuntime>(runtime)) ||
                 temporal < 0 || temporal > 1 || lowLatency < 0 || lowLatency > 1 || protEnabled < 0 || protEnabled > 1 || hdrEnabled < 0 || hdrEnabled > 1) {
-                error = L"预设库节点取值超出范围"; return false;
+                error = L"Preset library: node value out of range"; return false;
             }
             node.type = static_cast<EffectType>(type);
             node.enabled = enabled != 0;
@@ -1068,53 +1269,75 @@ bool PresetLibrary::parse(const std::string& data, std::vector<PresetEntry>& out
             node.protection.enabled = protEnabled != 0;
             node.videoHdr.enabled = hdrEnabled != 0;
             if(version>=3){int size;
-                if(!(in>>size)||!pipeline::validNrSizePolicy(static_cast<pipeline::NrSizePolicy>(size))){error=L"预设库 NR 分辨率非法";return false;}
+                if(!(in>>size)||!pipeline::validNrSizePolicy(static_cast<pipeline::NrSizePolicy>(size))){error=L"Preset library: invalid NR resolution";return false;}
                 node.nr.sizePolicy=static_cast<pipeline::NrSizePolicy>(size);
             }
-            if(version>=8&&!readNrCorrection(in,node.nr.residual.correction,version>=9)){error=L"预设库 NR 调控参数损坏";return false;}
+            if(version>=8&&!readNrCorrection(in,node.nr.residual.correction,version>=9)){error=L"Preset library NR correction parameters are invalid";return false;}
             if(version>=13){int performance=0;
-                if(!(in>>performance)||performance<0||performance>1){error=L"预设库 NR 模型字段损坏";return false;}
+                if(!(in>>performance)||performance<0||performance>1){error=L"Corrupt NR model field in preset library";return false;}
                 node.nr.model.performance=performance!=0;}
+            if (version>=30&&node.type==EffectType::NrEnhance){
+                auto& nr=node.nr;
+                int stack=0;
+                if(version==30){
+                    float color=1,brighten=1,darken=1;
+                    if(!(in>>stack>>nr.stackStrength>>color>>brighten>>darken>>nr.stackLimit>>nr.stackDetail)||
+                       !(color>=0&&color<=2&&brighten>=0&&brighten<=2&&darken>=0&&darken<=2)){
+                        error=L"Legacy NR residual layer settings in the preset library are corrupted";return false;
+                    }
+                    if(stack){nr.residual.color=color;nr.residual.brighten=brighten;nr.residual.darken=darken;}
+                }else if(!readNrFineTune(in,nr.residual.fineTune)||
+                         !(in>>stack>>nr.stackStrength>>nr.stackLimit>>nr.stackDetail)){
+                    error=L"NR fine-tuning settings in the preset library are corrupted";return false;
+                }
+                if(stack<0||stack>1||!validNrStack(nr.stackStrength,nr.stackLimit,nr.stackDetail)){
+                    error=L"NR residual layer settings in the preset library are corrupted";return false;
+                }
+                nr.residualStack=stack!=0;
+                if(version>=kHdrProtectionPresetVersion && !(in>>nr.model.hdrHighlightProtection)){
+                    error=L"Preset library HDR highlight protection field is corrupted";return false;
+                }
+            }
             if (version >= 2 && node.type == EffectType::Color) {
                 std::string lut;
-                if (!readColorSettings(in, node.color, lut, 19) ||
+                if (!readColorSettings(in, node.color, lut, 19, version>=kNrEditingPresetVersion) ||
                     (!lut.empty() && !node.color.setLutName(wide(lut))) || !node.color.validate().empty()) {
-                    error = L"预设库节点调色参数损坏"; return false;
+                    error = L"Preset library: node color settings damaged"; return false;
                 }
             }
             if (version >= 14 && node.type == EffectType::AntiAliasing && !readAntiAlias(in, node.aa)) {
-                error = L"预设库节点抗锯齿参数损坏"; return false;
+                error = L"Preset library: node anti-aliasing settings damaged"; return false;
             }
             // DLAA exists from v20 on: an older header cannot carry it.
             if (version < 20 && node.type == EffectType::AntiAliasing && node.aa.usesDlaa()) {
-                error = L"预设库版本不支持 DLAA 抗锯齿"; return false;
+                error = L"This preset library version does not support DLAA anti-aliasing"; return false;
             }
             if(node.type==EffectType::NrStabilizer&&!(in>>node.holdStrength>>node.holdTolerance)){
-                error=L"预设库稳定器字段损坏";return false;
+                error=L"Invalid preset stabilizer data.";return false;
             }
             if (node.type == EffectType::VideoDenoise &&
                 (!(in >> node.videoDenoise.luma >> node.videoDenoise.chroma) || !node.videoDenoise.valid())) {
-                error = L"预设库视频降噪参数损坏"; return false;
+                error = L"Video denoise settings in the preset library are corrupt"; return false;
             }
             if (version >= 15 && node.type == EffectType::Beauty && !readBeauty(in, node.beauty)) {
-                error = L"预设库节点美颜参数损坏"; return false;
+                error = L"Preset library: node beauty settings damaged"; return false;
             }
         }
-        if (version >= 15 && !readBeautyDetection(in, e.chain.beautyDetection)) { error = L"预设库美颜人脸识别字段损坏"; return false; }
+        if (version >= 15 && !readBeautyDetection(in, e.chain.beautyDetection)) { error = L"Preset library: beauty face detection fields damaged"; return false; }
         in >> std::ws;
         std::string lut;
         // 19 is the current colour-block schema: it includes the per-section
         // bypass mask that the writer always emits.
-        if (!readColorSettings(in, e.color, lut, 19)) { error = L"预设库调色字段损坏"; return false; }
-        if (!lut.empty() && !e.color.setLutName(wide(lut))) { error = L"预设库 LUT 名称非法"; return false; }
-        if (auto problem = e.color.validate(); !problem.empty()) { error = L"预设库调色参数超出范围"; return false; }
+        if (!readColorSettings(in, e.color, lut, 19, version>=kNrEditingPresetVersion)) { error = L"Preset library: color field damaged"; return false; }
+        if (!lut.empty() && !e.color.setLutName(wide(lut))) { error = L"Preset library: invalid LUT name"; return false; }
+        if (auto problem = e.color.validate(); !problem.empty()) { error = L"Preset library: color settings out of range"; return false; }
         // v1 stores its only grade after the chain, not in the Color node.
         // Restore that payload before a node-mode caller uses the chain itself.
         if (version == 1) {
             if (auto* color = e.chain.firstOf(EffectType::Color)) color->color = e.color;
         }
         auto compatible = e.chain;
-        if (auto verdict = validateChain(compatible); !verdict.accepted) { error = L"预设库链路违反顺序规则"; return false; }
+        if (auto verdict = validateChain(compatible); !verdict.accepted) { error = L"The preset library's chain breaks the order rules"; return false; }
         if (!preserveLegacy) e.chain = compatible;
         if (version >= 4) {
             int hasEditor = 0;
@@ -1124,7 +1347,7 @@ bool PresetLibrary::parse(const std::string& data, std::vector<PresetEntry>& out
                 if (!(in >> std::quoted(body)) || e.kind != ChainMode::Node ||
                     !ChainSessionStore::decode(body, *session) || !session->valid() ||
                     session->active != ChainMode::Node || session->configurations[1].chain != e.chain) {
-                    error = L"预设编辑文档无效，原状态保留"; return false;
+                    error = L"Invalid preset edit document; previous state kept"; return false;
                 }
                 e.nodeConfiguration = session->configurations[1];
             }
@@ -1134,42 +1357,52 @@ bool PresetLibrary::parse(const std::string& data, std::vector<PresetEntry>& out
             if(present){ChainGlobalSettings g;int target,backend,flow,optical,half,policy;
                 if(!(in>>target>>g.videoSrQuality>>backend>>flow>>optical>>half>>policy)||half<0||half>1)return false;
                 g.srTarget=pipeline::SrTarget(target);g.fgBackend=FrameGenerationBackend(backend);g.flow=FlowQuality(flow);g.opticalFlowBackend=OpticalFlowBackend(optical);g.amdFlowHalfResolution=half!=0;g.nrPolicy=pipeline::NrSizePolicy(policy);
-                if(!readRendering(in,g,version>=7,version>=11,version>=12,version>=16,version>=17,version>=28,version>=29))return false;e.globals=g;
+                if(!readRendering(in,g,version>=7,version>=11,version>=12,version>=16,version>=17,version>=28,version>=29,version>=kNrEditingPresetVersion,version>=kAmdVfgPresetVersion,version>=kFsrSrVersionPresetVersion))return false;e.globals=g;
             }
         }
         if(version>=10){
             int present=0;
-            if(!(in>>present)||present<0||present>1){error=L"预设光流字段损坏";return false;}
+            if(!(in>>present)||present<0||present>1){error=L"Preset optical-flow fields are damaged";return false;}
             if(present){
                 int backend,quality,half,content;
-                if(!(in>>backend>>quality>>half>>content)||half<0||half>1){error=L"预设光流字段损坏";return false;}
+                if(!(in>>backend>>quality>>half>>content)||half<0||half>1){error=L"Preset optical-flow fields are damaged";return false;}
                 if(!validContentRate(ContentRate(content))||
                    (version<24&&ContentRate(content)==ContentRate::Capture60To30Original)){
-                    error=L"预设去除重复帧档位与文件版本不匹配"; return false;
+                    error=L"The preset’s duplicate-removal mode is incompatible with its file version"; return false;
                 }
                 PresetFlowSettings f{OpticalFlowBackend(backend),FlowQuality(quality),half!=0,ContentRate(content)};
+                if(version>=kNrEditingPresetVersion){
+                    in>>std::ws;
+                    if(in.peek()=='@'){
+                        std::string field;
+                        if(!(in>>field>>f.nvidiaGrid)||field!="@nvof-grid")return false;
+                    }
+                }
                 EnhancementSettings contract;f.apply(contract);
-                if(!contract.validate().empty()){error=L"预设光流或去除重复帧设置无效";return false;}
+                if(!contract.validate().empty()){error=L"Invalid optical-flow or duplicate-removal preset settings";return false;}
                 e.flow=f;
             }
         }
         if(version<27&&((e.globals&&hasXessSr(*e.globals))||(e.nodeConfiguration&&configurationHasXessSr(*e.nodeConfiguration)))){
-            error=L"预设库格式或版本不支持";return false;
+            error=L"Preset library format or version not supported";return false;
+        }
+        if(version<kFsrSrVersionPresetVersion&&((e.globals&&hasFsrSrVersion(*e.globals))||(e.nodeConfiguration&&configurationHasFsrSrVersion(*e.nodeConfiguration)))){
+            error=L"Preset library format or version not supported";return false;
         }
         out.push_back(std::move(e));
     }
     in >> std::ws;
-    if (!in.eof()) { error = L"预设库尾部有多余数据"; return false; }
+    if (!in.eof()) { error = L"Preset library: extra data at the end"; return false; }
     return true;
 }
 
-std::string ChainSessionStore::encode(const ChainSession& session) {
+std::string ChainSessionStore::encode(const ChainSession& session, bool forceNrEditing, bool forceHdrProtection) {
     std::ostringstream out;
     out.imbue(std::locale::classic());
     const auto& editor = session.configurations[1].editor;
     const auto extended=[](const ChainGlobalSettings& g){return g.srTarget>pipeline::SrTarget::Uhd8K||g.hdrOutputMode!=HdrOutputMode::Hdr10||g.fgMotion!=MotionSource::Automatic||g.srMotion!=MotionSource::OpticalFlow||g.nrMotion!=MotionSource::OpticalFlow;};
     const bool rendering=std::any_of(session.configurations.begin(),session.configurations.end(),[&](const auto& c){return extended(c)||(c.editor&&c.editor->globals&&extended(*c.editor->globals));});
-    const auto usesVfg=[](const ChainGlobalSettings& g){return (g.fgBackend==FrameGenerationBackend::Vfg||g.fgBackend==FrameGenerationBackend::Anr||g.fgBackend==FrameGenerationBackend::AmdFrc||g.fgBackend==FrameGenerationBackend::Rife)||g.vfgQuality!=1;};
+    const auto usesVfg=[](const ChainGlobalSettings& g){return (g.fgBackend==FrameGenerationBackend::Vfg||g.fgBackend==FrameGenerationBackend::Anr||g.fgBackend==FrameGenerationBackend::AmdFrc||g.fgBackend==FrameGenerationBackend::Rife||g.fgBackend==FrameGenerationBackend::AmdVfg)||g.vfgQuality!=1;};
     const bool vfg=std::any_of(session.configurations.begin(),session.configurations.end(),[&](const auto& c){return usesVfg(c)||(c.editor&&c.editor->globals&&usesVfg(*c.editor->globals));});
     // Session v6 carries the static HDR output tuning (curve + metadata).
     const auto tuningCustom=[](const ChainConfiguration& c){
@@ -1224,7 +1457,17 @@ std::string ChainSessionStore::encode(const ChainSession& session) {
     const bool xessSr=std::any_of(session.configurations.begin(),session.configurations.end(),configurationHasXessSr);
     const bool rcas=std::any_of(session.configurations.begin(),session.configurations.end(),configurationHasRcas);
     const bool smart=std::any_of(session.configurations.begin(),session.configurations.end(),configurationHasSmartSr);
-    const int version = smart?24:rcas?23:xessSr?22:denoise?21:(individualModes||session.originalHalfRate||rife)?20:outputControls?16:dlaa?15:anySr?14:videoAi?13:dual?12:srStage?11:beauty?10:effects?9:nrModel?8:dlss?7:tuning?6:vfg?5:rendering?4:editor ? (editor->globals ? 3 : 2) : 1;
+    const bool fsrSrVer=std::any_of(session.configurations.begin(),session.configurations.end(),configurationHasFsrSrVersion);
+    const auto usesAmdVfg=[](const auto& g) {
+        return g.fgBackend == FrameGenerationBackend::AmdVfg ||
+            g.amdVfgFlowResolution != kDefaultVfgFlowResolution;
+    };
+    const bool amdVfg=std::any_of(session.configurations.begin(),session.configurations.end(),[&](const auto& c){
+        return usesAmdVfg(c)||(c.editor&&c.editor->globals&&usesAmdVfg(*c.editor->globals));
+    });
+    const bool nrEditing=forceNrEditing||std::any_of(session.configurations.begin(),session.configurations.end(),hasNrEditing);
+    const bool hdrProtection=forceHdrProtection||std::any_of(session.configurations.begin(),session.configurations.end(),configurationHasHdrProtection);
+    const int version = hdrProtection?kHdrProtectionSessionVersion:fsrSrVer?kFsrSrVersionSessionVersion:amdVfg?kAmdVfgSessionVersion:nrEditing?kNrEditingSessionVersion:smart?24:rcas?23:xessSr?22:denoise?21:(individualModes||session.originalHalfRate||rife)?20:outputControls?16:dlaa?15:anySr?14:videoAi?13:dual?12:srStage?11:beauty?10:effects?9:nrModel?8:dlss?7:tuning?6:vfg?5:rendering?4:editor ? (editor->globals ? 3 : 2) : 1;
     out << "VEYRA_CHAIN_SESSION " << version << '\n' << int(session.active) << ' ' << session.initialized[0] << ' ' << session.initialized[1];
     if(version>=4)out<<' '<<bool(editor);
     if(version>=20)out<<' '<<session.originalHalfRate;
@@ -1235,7 +1478,7 @@ std::string ChainSessionStore::encode(const ChainSession& session) {
         out << int(c.srTarget) << ' ' << c.videoSrQuality << ' ' << int(c.fgBackend) << ' '
             << int(c.flow) << ' ' << int(c.opticalFlowBackend) << ' ' << c.amdFlowHalfResolution << ' '
             << int(c.nrPolicy) << ' ' << c.selectedNr << ' ' << c.selectedColour;
-        if(version>=4)writeRendering(out,c,version>=5,version>=6,version>=7,version>=11,version>=12,version>=23,version>=24);out<<'\n';
+        if(version>=4)writeRendering(out,c,version>=5,version>=6,version>=7,version>=11,version>=12,version>=23,version>=24,version>=kNrEditingSessionVersion,version>=kAmdVfgSessionVersion,version>=kFsrSrVersionSessionVersion);out<<'\n';
         PresetEntry entry;
         entry.name = i == 0 ? L"list" : L"node";
         entry.kind = ChainMode(i); entry.chain = c.chain;
@@ -1253,7 +1496,7 @@ std::string ChainSessionStore::encode(const ChainSession& session) {
             const auto& g = *document.globals;
             out << int(g.srTarget) << ' ' << g.videoSrQuality << ' ' << int(g.fgBackend) << ' '
                 << int(g.flow) << ' ' << int(g.opticalFlowBackend) << ' ' << g.amdFlowHalfResolution << ' '
-                << int(g.nrPolicy);if(version>=4)writeRendering(out,g,version>=5,version>=6,version>=7,version>=11,version>=12,version>=23,version>=24);out<<'\n';
+                << int(g.nrPolicy);if(version>=4)writeRendering(out,g,version>=5,version>=6,version>=7,version>=11,version>=12,version>=23,version>=24,version>=kNrEditingSessionVersion,version>=kAmdVfgSessionVersion,version>=kFsrSrVersionSessionVersion);out<<'\n';
         }
         out << graph.nextId << ' ' << graph.inputNext << ' ' << document.nodes.nodeCount << '\n';
         // The ordinary preset codec validates a linear runtime chain. Use a
@@ -1280,14 +1523,14 @@ bool ChainSessionStore::decode(const std::string& data, ChainSession& session, b
     std::istringstream in(data); in.imbue(std::locale::classic());
     std::string magic, body; int version = 0, active = 0, list = 0, node = 0;
     if (!(in >> magic >> version >> active >> list >> node) || magic != "VEYRA_CHAIN_SESSION" ||
-        (version < 1 || version > 24) || active < 0 || active > 1 || list != 1 || node < 0 || node > 1) return false;
+        (version < 1 || version > kHdrProtectionSessionVersion) || active < 0 || active > 1 || list != 1 || node < 0 || node > 1) return false;
     int hasEditor=version>=2?1:0;
     if(version>=4&&(!(in>>hasEditor)||hasEditor<0||hasEditor>1))return false;
     ChainSession parsed; parsed.active = ChainMode(active); parsed.initialized = {true, node != 0};
     int original=version==19;
     if(version>=20&&(!(in>>original)||original<0||original>1))return false;
     parsed.originalHalfRate=original!=0;
-    const int presetVersion=version>=24?29:version>=23?28:version>=22?27:version>=21?26:version>=20?25:version==18?23:version>=17?22:
+    const int presetVersion=version>=kHdrProtectionSessionVersion?kHdrProtectionPresetVersion:version>=kFsrSrVersionSessionVersion?kFsrSrVersionPresetVersion:version>=kAmdVfgSessionVersion?kAmdVfgPresetVersion:version>=kNrEditingSessionVersion?kNrEditingPresetVersion:version==25?30:version>=24?29:version>=23?28:version>=22?27:version>=21?26:version>=20?25:version==18?23:version>=17?22:
         version>=16?21:version>=15?20:version>=13?18:version>=10?15:version>=9?14:version>=8?13:11;
     for (auto& c : parsed.configurations) {
         int target, backend, flow, optical, half, policy;
@@ -1296,8 +1539,9 @@ bool ChainSessionStore::decode(const std::string& data, ChainSession& session, b
         c.srTarget = pipeline::SrTarget(target); c.fgBackend = FrameGenerationBackend(backend);
         c.flow = FlowQuality(flow); c.opticalFlowBackend = OpticalFlowBackend(optical);
         c.amdFlowHalfResolution = half != 0; c.nrPolicy = pipeline::NrSizePolicy(policy);
-        if(version>=4&&!readRendering(in,c,version>=5,version>=6,version>=7,version>=11,version>=12,version>=23,version>=24))return false;
+        if(version>=4&&!readRendering(in,c,version>=5,version>=6,version>=7,version>=11,version>=12,version>=23,version>=24,version>=kNrEditingSessionVersion,version>=kAmdVfgSessionVersion,version>=kFsrSrVersionSessionVersion))return false;
         if(version<22&&hasXessSr(c))return false;
+        if(version<kFsrSrVersionSessionVersion&&hasFsr4Sr(c))return false;
     }
     if (!(in >> std::quoted(body))) return false;
     std::vector<PresetEntry> entries; std::wstring def, error;
@@ -1320,8 +1564,9 @@ bool ChainSessionStore::decode(const std::string& data, ChainSession& session, b
             g.srTarget = pipeline::SrTarget(target); g.fgBackend = FrameGenerationBackend(backend);
             g.flow = FlowQuality(flow); g.opticalFlowBackend = OpticalFlowBackend(optical);
             g.amdFlowHalfResolution = half != 0; g.nrPolicy = pipeline::NrSizePolicy(policy);
-            if(version>=4&&!readRendering(in,g,version>=5,version>=6,version>=7,version>=11,version>=12,version>=23,version>=24))return false;
+            if(version>=4&&!readRendering(in,g,version>=5,version>=6,version>=7,version>=11,version>=12,version>=23,version>=24,version>=kNrEditingSessionVersion,version>=kAmdVfgSessionVersion,version>=kFsrSrVersionSessionVersion))return false;
             if(version<22&&hasXessSr(g))return false;
+            if(version<kFsrSrVersionSessionVersion&&hasFsr4Sr(g))return false;
             editor->globals = g;
         }
         uint32_t count = 0;
@@ -1350,6 +1595,15 @@ bool ChainSessionStore::decode(const std::string& data, ChainSession& session, b
     session = std::move(parsed);
     return true;
 }
+
+ChainSessionStore::ChainSessionStore(std::filesystem::path path)
+    : path_(std::move(path)), base_(path_),
+      xessSrPath_(std::filesystem::path(path_).concat(L".xess-sr")),
+      fsrRcasPath_(std::filesystem::path(path_).concat(L".fsr-rcas")),
+      smartSrPath_(std::filesystem::path(path_).concat(L".smart-sr")),
+      nrEditingPath_(std::filesystem::path(path_).concat(L".nr-lab")),
+      legacyNrStackPath_(std::filesystem::path(path_).concat(L".nr-residual-stack")),
+      amdVfgPath_(std::filesystem::path(path_).concat(L".amd-vfg")) {}
 
 bool ChainSessionStore::load(ChainSession& session) {
     const auto directDenoise=std::filesystem::path(path_).concat(L".video-denoise");
@@ -1413,13 +1667,18 @@ bool ChainSessionStore::load(ChainSession& session) {
     // DLAA anti-aliasing nodes (library v20, session v15).
     const auto dlaaPath=std::filesystem::path(path_).concat(L".dlaa");
     if(std::filesystem::exists(directDlaa))path_=directDlaa;else if(std::filesystem::exists(dlaaPath))path_=dlaaPath;
-    // v22: 「自动」倍率标记（本地功能；上游的 v21 已是 output-controls）。
+    // v22: "Automatic" magnification flag (native feature; upstream v21 is already output-controls).
     const auto autoFgPath=std::filesystem::path(path_).concat(L".auto-fg");
     const auto controlsPath=std::filesystem::path(path_).concat(L".output-controls");
     if(std::filesystem::exists(directAutoFg))path_=directAutoFg;
     else if(std::filesystem::exists(directControls))path_=directControls;
     else if(std::filesystem::exists(autoFgPath))path_=autoFgPath;
     else if(std::filesystem::exists(controlsPath))path_=controlsPath;
+    // An.output-controls file later saved with the "auto" flag continues as its own.auto-fg sidecar.
+    if(path_.wstring().ends_with(L".output-controls")){
+        const auto upgradedControls=std::filesystem::path(path_).concat(L".auto-fg");
+        if(std::filesystem::exists(upgradedControls))path_=upgradedControls;
+    }
     const auto modesPath=std::filesystem::path(path_).concat(L".exclusion-modes");
     if(std::filesystem::exists(directModes))path_=directModes;
     else if(std::filesystem::exists(modesPath))path_=modesPath;
@@ -1435,6 +1694,12 @@ bool ChainSessionStore::load(ChainSession& session) {
     if(std::filesystem::exists(xessSrPath_,ec))path_=xessSrPath_;
     if(std::filesystem::exists(fsrRcasPath_,ec))path_=fsrRcasPath_;
     if(std::filesystem::exists(smartSrPath_,ec))path_=smartSrPath_;
+    if(std::filesystem::exists(legacyNrStackPath_,ec))path_=legacyNrStackPath_;
+    if(std::filesystem::exists(nrEditingPath_,ec))path_=nrEditingPath_;
+    if(std::filesystem::exists(amdVfgPath_,ec))path_=amdVfgPath_;
+    if(const auto fsrSrVer=fsrSrVerSidecar(base_);std::filesystem::exists(fsrSrVer,ec))path_=fsrSrVer;
+    if(const auto hdr=hdrProtectionSidecar(base_);std::filesystem::exists(hdr,ec))path_=hdr;
+    if(const auto compact=compactSidecar(base_);std::filesystem::exists(compact,ec))path_=compact;
     const bool exists = std::filesystem::exists(path_, ec);
     if (!exists && !ec) return true;
     const auto size = std::filesystem::file_size(path_, ec);
@@ -1448,31 +1713,46 @@ bool ChainSessionStore::load(ChainSession& session) {
         }
     }
     corrupt_ = true;
-    error_ = L"模式会话损坏、无法读取或版本不支持；原文件保留，禁止覆盖";
+    error_ = L"The mode session is damaged, unreadable or an unsupported version; the original file is kept and not overwritten";
     return false;
 }
 
 bool ChainSessionStore::save(const ChainSession& session) {
     error_.clear();
-    if (corrupt_) { error_ = L"模式会话损坏，已拒绝覆盖原文件"; return false; }
-    if (!session.valid()) { error_ = L"模式会话包含无效链或参数，未保存"; return false; }
-    const auto data = encode(session);
+    if (corrupt_) { error_ = L"The mode session is damaged; overwriting the original file was refused"; return false; }
+    if (!session.valid()) { error_ = L"The mode session contains an invalid chain or settings; not saved"; return false; }
+    const auto fsrSrVerPath = fsrSrVerSidecar(base_);
+    const auto data = encode(session,path_==legacyNrStackPath_||path_==nrEditingPath_||path_==amdVfgPath_||path_==fsrSrVerPath,
+        path_==hdrProtectionSidecar(base_));
     ChainSession checked;
-    if (!decode(data, checked)) { error_ = L"模式会话编码校验失败，未保存"; return false; }
-    const bool smartSidecar=path_==smartSrPath_;
-    const bool upgradeSmart=!smartSidecar&&data.starts_with("VEYRA_CHAIN_SESSION 24\n");
+    if (!decode(data, checked)) { error_ = L"Mode session encoding check failed; not saved"; return false; }
+    // Once in the compact file, stay there: no further tags or upgrade copies.
+    const bool compactFile=path_==compactSidecar(base_);
+    const bool hdrSidecar=path_==hdrProtectionSidecar(base_);
+    const bool fsrSrVerSidecarActive=hdrSidecar||path_==fsrSrVerPath;
+    const bool amdVfgSidecar=fsrSrVerSidecarActive||path_==amdVfgPath_;
+    const bool nrEditingSidecar=amdVfgSidecar||path_==nrEditingPath_;
+    const bool smartSidecar=nrEditingSidecar||path_==smartSrPath_;
+    const bool upgradeHdr=!compactFile&&!hdrSidecar&&data.starts_with("VEYRA_CHAIN_SESSION 29\n");
+    const bool upgradeFsrSrVer=!compactFile&&!fsrSrVerSidecarActive&&data.starts_with("VEYRA_CHAIN_SESSION 28\n");
+    const bool upgradeAmdVfg=!compactFile&&!amdVfgSidecar&&data.starts_with("VEYRA_CHAIN_SESSION 27\n");
+    const bool upgradeNrEditing=!compactFile&&!nrEditingSidecar&&data.starts_with("VEYRA_CHAIN_SESSION 26\n");
+    const bool upgradeSmart=!compactFile&&!smartSidecar&&data.starts_with("VEYRA_CHAIN_SESSION 24\n");
     const bool rcasSidecar=smartSidecar||path_==fsrRcasPath_;
     const bool srSidecar=rcasSidecar||path_==xessSrPath_;
-    const bool upgradeRcas=!rcasSidecar&&data.starts_with("VEYRA_CHAIN_SESSION 23\n");
-    const bool upgradeXessSr=!srSidecar&&data.starts_with("VEYRA_CHAIN_SESSION 22\n");
+    const bool upgradeRcas=!compactFile&&!rcasSidecar&&data.starts_with("VEYRA_CHAIN_SESSION 23\n");
+    const bool upgradeXessSr=!compactFile&&!srSidecar&&data.starts_with("VEYRA_CHAIN_SESSION 22\n");
     const bool denoiseSidecar=path_.wstring().ends_with(L".video-denoise");
-    const bool upgradeDenoise=!srSidecar&&!denoiseSidecar&&data.starts_with("VEYRA_CHAIN_SESSION 21\n");
+    const bool upgradeDenoise=!compactFile&&!srSidecar&&!denoiseSidecar&&data.starts_with("VEYRA_CHAIN_SESSION 21\n");
     const bool separate=srSidecar||denoiseSidecar||path_.wstring().ends_with(L".fg-options");
-    const bool upgrade=!separate && data.starts_with("VEYRA_CHAIN_SESSION 20\n");
-    if(!separate&&!upgradeSmart&&!upgrade&&!upgradeDenoise&&!upgradeXessSr&&!upgradeRcas&&!path_.wstring().ends_with(L".exclusion-modes")&&
+    const bool upgrade=!compactFile&&!separate&&data.starts_with("VEYRA_CHAIN_SESSION 20\n");
+    if(!compactFile&&!separate&&!upgradeHdr&&!upgradeFsrSrVer&&!upgradeAmdVfg&&!upgradeNrEditing&&!upgradeSmart&&!upgrade&&!upgradeDenoise&&!upgradeXessSr&&!upgradeRcas&&!path_.wstring().ends_with(L".exclusion-modes")&&
        !path_.wstring().ends_with(L".half-rate-variants")){
+    // v17 ("auto" magnification mark) gets its own file like library v22, so a v16 build
+    // never finds a version it cannot read in its .output-controls session.
+    if(data.starts_with("VEYRA_CHAIN_SESSION 17")&&!path_.wstring().ends_with(L".auto-fg"))path_=std::filesystem::path(path_).concat(L".auto-fg");
     if(data.starts_with("VEYRA_CHAIN_SESSION 16")&&!path_.wstring().ends_with(L".output-controls"))path_=std::filesystem::path(path_).concat(L".output-controls");
-    if(!path_.wstring().ends_with(L".output-controls")){
+    if(!path_.wstring().ends_with(L".auto-fg")&&!path_.wstring().ends_with(L".output-controls")){
 
     if(data.starts_with("VEYRA_CHAIN_SESSION 15")&&!path_.wstring().ends_with(L".dlaa"))path_=std::filesystem::path(path_).concat(L".dlaa");
     if(!path_.wstring().ends_with(L".dlaa")){
@@ -1520,18 +1800,25 @@ bool ChainSessionStore::save(const ChainSession& session) {
     }
 
     auto destination=path_;
-    if(upgradeSmart)destination=smartSrPath_;
-    else if(upgradeRcas)destination=fsrRcasPath_;
-    else if(upgradeXessSr)destination=xessSrPath_;
-    else if(upgradeDenoise)destination+=L".video-denoise";
-    else if(upgrade)destination+=L".fg-options";
+    if(!compactFile){
+        if(upgradeHdr)destination=hdrProtectionSidecar(base_);
+        else if(upgradeFsrSrVer)destination=fsrSrVerPath;
+        else if(upgradeAmdVfg)destination=amdVfgPath_;
+        else if(upgradeNrEditing)destination=nrEditingPath_;
+        else if(upgradeSmart)destination=smartSrPath_;
+        else if(upgradeRcas)destination=fsrRcasPath_;
+        else if(upgradeXessSr)destination=xessSrPath_;
+        else if(upgradeDenoise)destination+=L".video-denoise";
+        else if(upgrade)destination+=L".fg-options";
+        if(sidecarTooLong(destination))destination=compactSidecar(base_);
+    }
     std::error_code ec;
     if (!destination.parent_path().empty()) std::filesystem::create_directories(destination.parent_path(), ec);
     if (ec) {
         // Put the path and the OS reason into the message that already reaches the
         // log: "cannot create directory" alone gives nobody anything to act on.
         const std::string reason = ec.message();
-        error_ = std::format(L"模式会话目录无法创建: {} ({}）", destination.wstring(),
+        error_ = std::format(L"Cannot create the mode session directory: {} ({})", destination.wstring(),
             std::wstring(reason.begin(), reason.end()));
         return false;
     }
@@ -1543,7 +1830,7 @@ bool ChainSessionStore::save(const ChainSession& session) {
     }
     if (!written || !MoveFileExW(temporary.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         std::filesystem::remove(temporary, ec);
-        error_ = L"模式会话写入或替换失败，原存档保留"; return false;
+        error_ = L"Could not write or replace the mode session; the old saved state is kept"; return false;
     }
     path_=std::move(destination);
     return true;

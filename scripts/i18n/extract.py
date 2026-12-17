@@ -2,6 +2,12 @@
 
 usage: python -B scripts/i18n/extract.py [--check]
 
+CodyKoInABox Edition: source strings are English. scripts/i18n/apply_english.py
+rewrites any Simplified Chinese UI text from this catalog. --check fails when a
+Chinese string has no English translation or a placeholder mismatch. Writing the
+catalog keeps entries that are no longer in the source, so a later merge can
+still be translated. The interface does not load this file.
+
 Sources (Simplified Chinese is the source language and the lookup key):
   * QML: the argument of every qsTr("...") in qml/Veyra;
   * C++ UI: tr("...") / QCoreApplication::translate(..., "...") and the other Chinese literals in
@@ -10,8 +16,9 @@ Sources (Simplified Chinese is the source language and the lookup key):
     text. std::format slots ({}, {:.1f}) stay in the key; the runtime matches them as patterns.
 Adjacent C++ literals ("a" "b") are joined, as the compiler does.
 
-Entries no source uses any more are dropped. --check reports placeholder mismatches
-({} count, %1..%9) and missing translations without writing anything.
+--check reports Chinese source text that is not in the catalog, English gaps, and
+placeholder mismatches ({ } count, %1..%9). Entries that the English rewrite has
+already removed from the source stay in the catalog on purpose.
 """
 import json
 import re
@@ -20,7 +27,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = ROOT / 'i18n/catalog.json'
-LANGS = ('zh-TW', 'en', 'ja', 'ko', 'es', 'fr', 'de', 'pt-BR', 'ru')
+LANGS = ('en',)
 HAN = re.compile('[一-鿿]')
 ESC = {'n': '\n', 't': '\t', '"': '"', "'": "'", '\\': '\\', '0': '\0'}
 
@@ -54,7 +61,7 @@ def qml_strings(text):
         yield unescape(text[i:j]), ctx.group(1) if ctx else ''
 
 
-# tr("关闭", "off"): a C++ string with a disambiguation.
+# tr("off", "off"): a C++ string with a disambiguation.
 CPP_DISAMBIGUATED = re.compile(r'\btr\(\s*"((?:[^"\\]|\\.)*)"\s*,\s*"([^"]*)"\s*\)')
 
 
@@ -123,7 +130,7 @@ def collect():
     # The bridge's private state/default strings moved out of its translation
     # unit. Keep collecting exactly that source alongside its domain modules.
     cpp += [ROOT / 'src/ui/QmlPlayerBridge_p.h']
-    # The live status words (正常 / 输出未达标 / ...) come from this header and
+    # The live status words (normal/output not up to standard/...) come from this header and
     # are shown through uiText() in the status bar.
     cpp += [ROOT / 'apps/veyra/ui/LiveStatusHistory.h']
     for d in ('engine', 'source', 'gfx', 'pipeline', 'moonlight', 'xbox', 'remoteplay', 'sink', 'media', 'ngx', 'base'):
@@ -177,9 +184,34 @@ def main():
             if placeholders(t) != want:
                 problems += 1
                 print(f'placeholder mismatch [{lang}] {e["zh"]!r} -> {t!r}')
-    print(f'entries={len(entries)} dropped={sorted(set(old) - set(found))[:8]} missing={missing} placeholder problems={problems}')
+    added = sorted(set(found) - set(old))
+    kept = sorted(set(old) - set(found))
+    print(f'entries={len(entries)} added={len(added)} kept={len(kept)} missing={missing} placeholder problems={problems}')
     if '--check' in sys.argv:
-        sys.exit(1 if problems else 0)
+        # Chinese still in the source must have an English catalog line. Entries left
+        # over after apply_english.py are the map for the next run, not a failure.
+        for zh, ctx in added[:20]:
+            print(f'not in catalog: {zh!r}' + (f' ctx={ctx!r}' if ctx else ''))
+        shown = 0
+        for e in entries:
+            gaps = [lang for lang in LANGS if not e[lang]]
+            if gaps and (e['zh'], e.get('ctx', '')) not in set(added) and shown < 20:
+                shown += 1
+                print(f'missing {",".join(gaps)}: {e["zh"]!r}')
+        sys.exit(1 if problems or added or any(missing.values()) else 0)
+    seen = {(e['zh'], e.get('ctx', '')) for e in entries}
+    for key in kept:
+        old_e = old[key]
+        kept_e = {'zh': old_e['zh']}
+        if old_e.get('ctx'):
+            kept_e['ctx'] = old_e['ctx']
+        if old_e.get('src'):
+            kept_e['src'] = old_e['src']
+        for lang in LANGS:
+            kept_e[lang] = old_e.get(lang, '')
+        if old_e.get('note'):
+            kept_e['note'] = old_e['note']
+        entries.append(kept_e)
     CATALOG.parent.mkdir(exist_ok=True)
     CATALOG.write_text(json.dumps({'entries': entries}, ensure_ascii=False, indent=1) + '\n', encoding='utf-8')
 

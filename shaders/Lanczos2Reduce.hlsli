@@ -1,5 +1,15 @@
 #include "Lanczos2AA.hlsli"
 
+// NR input reduction defines this to 1. In SDR the plain Lanczos
+// result overshoots by ~6% of an edge step, so a dark pixel beside a bright one
+// goes negative; the NR runtime clamps its input at 0 but the residual is taken
+// against this texture, which painted a bright rim inside dark silhouettes.
+// With the define, SDR is clamped to the positive-lobe range like HDR already is.
+// Display scaling and SR resolve leave it 0 and stay byte-identical.
+#ifndef VEYRA_REDUCE_DERING_SDR
+#define VEYRA_REDUCE_DERING_SDR 0
+#endif
+
 // Share a tile of linear samples from ReadLinear(), so the SR resolve
 // decodes/restores a texel once per group.
 // The separable pass needs no full-sized intermediate or extra dispatch.
@@ -8,11 +18,19 @@
 groupshared float4 linearTile[22][23];
 groupshared float4 horizontalTile[22][9];
 #else
-static const uint2 TileCapacity = uint2(48, 32);
-groupshared float4 linearTile[32][49];
-groupshared float4 horizontalTile[32][9];
-groupshared float horizontalWeights[8][48];
-groupshared float verticalWeights[8][32];
+#ifdef VEYRA_REDUCE_3_TO_2
+// Eight outputs at exactly 3:2 use at most 16 input samples per axis.
+static const uint TileWidth = 16;
+static const uint TileHeight = 16;
+#else
+static const uint TileWidth = 48;
+static const uint TileHeight = 32;
+#endif
+static const uint2 TileCapacity = uint2(TileWidth, TileHeight);
+groupshared float4 linearTile[TileHeight][TileWidth + 1];
+groupshared float4 horizontalTile[TileHeight][9];
+groupshared float horizontalWeights[8][TileWidth];
+groupshared float verticalWeights[8][TileHeight];
 
 struct FilterSpan {
     float center;
@@ -48,7 +66,11 @@ struct FilterSum {
     {
         value += color*w;
         weight += w;
+#if VEYRA_REDUCE_DERING_SDR
+        if (w != 0.0) {
+#else
         if (hdr > 0.5 && w != 0.0) {
+#endif
             peak = max(peak, max(color.r, max(color.g, color.b)));
             if (w > 0.0) {
                 lo = min(lo, color.rgb);
@@ -60,9 +82,14 @@ struct FilterSum {
     float4 finish()
     {
         float4 filtered = value/weight;
-        // Keep HDR highlights inside the positive lobe's range. This also
-        // preserves negative wide-gamut components already in the source.
-        if (peak > 1.0) filtered.rgb = clamp(filtered.rgb, lo, hi);
+        // Clamp HDR across the full luminance range (not only >80 nits) so
+        // Lanczos negative lobes never ring HDR shadows negative before NR.
+        // With VEYRA_REDUCE_DERING_SDR (NR input reduction), clamp SDR too.
+#if VEYRA_REDUCE_DERING_SDR
+        filtered.rgb = clamp(filtered.rgb, lo, hi);
+#else
+        if (hdr > 0.5) filtered.rgb = clamp(filtered.rgb, lo, hi);
+#endif
         return filtered;
     }
 };
@@ -97,14 +124,19 @@ float4 Filter2x(float4 a, float4 b, float4 c, float4 d, float4 e, float4 f, floa
 {
     const float4 value = -0.00886333*(a+h) - 0.04194003*(b+g)
                           + 0.11650009*(c+f) + 0.43430327*(d+e);
+#if !VEYRA_REDUCE_DERING_SDR
     if (hdr <= 0.5) return value;
+#endif
     const float3 centerHi = max(max(c.rgb, d.rgb), max(e.rgb, f.rgb));
-    const float3 hi = max(centerHi, max(max(a.rgb, b.rgb), max(g.rgb, h.rgb)));
-    if (!any(hi > 1.0)) return value;
     const float3 centerLo = min(min(c.rgb, d.rgb), min(e.rgb, f.rgb));
     return float4(clamp(value.rgb, centerLo, centerHi), value.a);
 }
 
+#ifndef VEYRA_WRITE_REDUCED
+#define VEYRA_WRITE_REDUCED(p, v) outputTex[p] = (v)
+#endif
+
+#ifndef VEYRA_REDUCE_3_TO_2
 void Reduce2x(uint2 origin, uint lane, uint2 thread, bool write, int2 sourceLast)
 {
     const int2 first = int2(origin)*2 - 3;
@@ -125,11 +157,12 @@ void Reduce2x(uint2 origin, uint lane, uint2 thread, bool write, int2 sourceLast
 
     if (write) {
         const uint y = thread.y*2;
-        outputTex[origin+thread] = Filter2x(horizontalTile[y][thread.x], horizontalTile[y+1][thread.x],
+        VEYRA_WRITE_REDUCED(origin+thread, Filter2x(horizontalTile[y][thread.x], horizontalTile[y+1][thread.x],
             horizontalTile[y+2][thread.x], horizontalTile[y+3][thread.x], horizontalTile[y+4][thread.x],
-            horizontalTile[y+5][thread.x], horizontalTile[y+6][thread.x], horizontalTile[y+7][thread.x]);
+            horizontalTile[y+5][thread.x], horizontalTile[y+6][thread.x], horizontalTile[y+7][thread.x]));
     }
 }
+#endif
 
 [numthreads(8,8,1)]
 void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uint3 thread : SV_GroupThreadID)
@@ -145,13 +178,15 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uint3 thread : SV
 #else
     const float2 factor = float2(sourceW,sourceH)/float2(extent);
     if (all(factor == 1.0)) {
-        if (write) outputTex[pixel] = ReadLinear(pixel);
+        if (write) VEYRA_WRITE_REDUCED(pixel, ReadLinear(pixel));
         return;
     }
+#ifndef VEYRA_REDUCE_3_TO_2
     if (all(uint2(sourceW,sourceH) == 2*extent)) {
         Reduce2x(origin,lane,thread.xy,write,sourceLast);
         return;
     }
+#endif
 
     const int2 first = int2(Span(origin.x,factor.x).first, Span(origin.y,factor.y).first);
     const uint2 last = origin + count - 1;
@@ -159,7 +194,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uint3 thread : SV
     const FilterSpan sx = Span(pixel.x,factor.x);
     const FilterSpan sy = Span(pixel.y,factor.y);
     if (any(size > TileCapacity)) {
-        if (write) outputTex[pixel] = ReduceLarge(sx,sy,sourceLast);
+        if (write) VEYRA_WRITE_REDUCED(pixel, ReduceLarge(sx,sy,sourceLast));
         return;
     }
 
@@ -191,7 +226,7 @@ void main(uint3 group : SV_GroupID, uint lane : SV_GroupIndex, uint3 thread : SV
             const uint i = uint(y-first.y);
             column.add(horizontalTile[i][thread.x], verticalWeights[thread.y][i]);
         }
-        outputTex[pixel] = column.finish();
+        VEYRA_WRITE_REDUCED(pixel, column.finish());
     }
 #endif
 }

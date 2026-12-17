@@ -1,5 +1,8 @@
 #include "veyra/sink/VideoEncoder.h"
+#include "veyra/source/Nv12Pack.h"
+#include "veyra/sink/AnnexBParameterSets.h"
 #include "veyra/sink/MfLiveEncoder.h"
+#include "veyra/sink/AnnexBParameterSets.h"
 #include "veyra/pipeline/EnhanceGraph.h"
 #include "veyra/pipeline/GpuPassUtils.h"
 #include "veyra/gfx/D3D12DeviceContext.h"
@@ -36,7 +39,10 @@
 // FFmpeg n9.0.1, local source C:\veyra-deps\ffmpeg-ps5-slices-source). Veyra is
 // GPLv3 and the port is recorded in THIRD_PARTY_NOTICES.md. Divergence: Veyra
 // feeds NV12 from its own D3D12 graph (readback pack) instead of AVFrame, and
-// the MFT output is written straight into the MP4 writer.
+// the MFT output is written straight into the MP4 writer. Intel Quick Sync
+// does not put SPS/PPS on the output type at SetOutputType; that blob arrives
+// with the first MF_E_TRANSFORM_STREAM_CHANGE (or, failing that, in the first
+// Annex B sample). The muxer writes avcC/hvcC only once the bytes exist.
 namespace veyra::sink {
 namespace {
 using namespace veyra::pipeline;
@@ -127,9 +133,9 @@ bool listHardwareMfts(bool hevc,uint32_t adapterVendorId,std::vector<MftCandidat
     MFT_REGISTER_TYPE_INFO outputInfo{MFMediaType_Video,hevc?MFVideoFormat_HEVC:MFVideoFormat_H264};
     IMFActivate** activates=nullptr;UINT32 count=0;
     const HRESULT listed=MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER,MFT_ENUM_FLAG_HARDWARE|MFT_ENUM_FLAG_SORTANDFILTER,&inputInfo,&outputInfo,&activates,&count);
-    if(FAILED(listed)){detail=L"系统编码器枚举失败";log::error("mf-encoder",std::format("MFTEnumEx failed hr={}",hrName(listed)));return false;}
+    if(FAILED(listed)){detail=L"Could not enumerate system encoders";log::error("mf-encoder",std::format("MFTEnumEx failed hr={}",hrName(listed)));return false;}
     if(count==0){
-        detail=hevc?L"系统里没有可用的 HEVC 硬件编码器":L"系统里没有可用的 H.264 硬件编码器";
+        detail=hevc?L"No HEVC hardware encoder is available on this system":L"No H.264 hardware encoder is available on this system";
         log::warn("mf-encoder","no hardware MFT for the requested codec");CoTaskMemFree(activates);return false;
     }
     const auto keyword=vendorKeyword(adapterVendorId);
@@ -142,7 +148,7 @@ bool listHardwareMfts(bool hevc,uint32_t adapterVendorId,std::vector<MftCandidat
     }
     for(UINT32 index=0;index<count;++index)activates[index]->Release();
     CoTaskMemFree(activates);
-    if(candidates.empty()){detail=L"系统硬件编码器无法激活";return false;}
+    if(candidates.empty()){detail=L"The system hardware encoder cannot be activated";return false;}
     std::stable_sort(candidates.begin(),candidates.end(),[&](const MftCandidate& a,const MftCandidate& b){
         return containsFold(a.name,keyword)&&!containsFold(b.name,keyword);
     });
@@ -170,19 +176,30 @@ public:
     EncoderBackend backend() const override {return EncoderBackend::MediaFoundation;}
     std::wstring lastError() const override {return error_;}
     std::wstring describe() const override {
-        return hevc_?std::format(L"系统硬件编码 HEVC（{}）",friendly_):std::format(L"系统硬件编码 H.264（{}）",friendly_);
+        return hevc_?std::format(L"System hardware encoder HEVC ({})",friendly_):std::format(L"System hardware encoder H.264 ({})",friendly_);
     }
 
 private:
     bool setupTypes();
     bool applyRateControl();
+    // Copies MF_MT_MPEG_SEQUENCE_HEADER when the attribute is present. A missing
+    // attribute is not a failure: Intel Quick Sync publishes it later.
+    bool takeSequenceHeader(IMFAttributes* attributes);
     bool readExtradata();
+    bool acceptStreamChange();
+    bool ensureExtradata(IMFSample* sample, const uint8_t* data, size_t size);
     bool createOutputSample(IMFSample** sample);
     bool waitEvents();
+    // Pause between async MFT event polls. sleep_for(1 ms) rounds up to the
+    // system tick (15.6 ms by default: the app does not raise the global timer
+    // resolution), which let a single encode wait a whole frame for
+    // METransformNeedInput. A high-resolution waitable timer sleeps ~0.25 ms.
+    void pauseBetweenEventPolls();
+    HANDLE eventPollTimer_=nullptr;
     bool drainOutputs(bool waitForOutput);
     bool writeSample(IMFSample* sample);
     bool convertToNv12(unsigned frameSlot,bool generated);
-    bool sampleFromPacked(int64_t pts,IMFSample** sample);
+    bool sampleFromReadback(int64_t pts,IMFSample** sample);
     bool openTransform(const EncoderConfig& config);
     bool submitSample(IMFSample* sample);
 
@@ -213,7 +230,6 @@ private:
     StateTracker states_;
     ComPtr<ID3D12Resource> y_,uv_,yRead_,uvRead_;
     UINT yPitch_=0,uvPitch_=0;
-    std::vector<uint8_t> packed_;
     HANDLE fenceEvent_=nullptr;
     bool mfAcquired_=false;
     // Live recorder: sample times are microseconds (x10 in MF units) and key
@@ -236,7 +252,7 @@ bool MfVideoEncoder::open(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& rin
         // The MFT path is 8-bit 4:2:0 only; producing an SDR file from an HDR
         // source without telling the user would be a silent quality lie.
         log::error("mf-encoder","HDR export requires NVENC (HEVC Main10); Media Foundation path refused");
-        error_=L"HDR 10bit 不支持此系统编码路径（仅 8bit NV12）";
+        error_=L"HDR 10-bit is not supported on this system encoder path (8-bit NV12 only)";
         return false;
     }
     if(width_<16||height_<16||(width_&1)||(height_&1)){
@@ -265,12 +281,13 @@ bool MfVideoEncoder::open(gfx::D3D12DeviceContext& ctx,gfx::CommandSlotRing& rin
         return SUCCEEDED(ctx.device()->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&out)));
     };
     if(!makeReadback(height_,width_,yRead_,yPitch_)||!makeReadback(height_/2,width_,uvRead_,uvPitch_))return false;
-    packed_.resize(size_t(width_)*height_+size_t(width_)*(height_/2));
     fenceEvent_=CreateEventW(nullptr,FALSE,FALSE,nullptr);
     if(!fenceEvent_){error_=std::format(L"CreateEvent win32={}",GetLastError());return false;}
     if(!check(transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH,0),L"Flush"))return false;
     if(!check(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0),L"BeginStreaming"))return false;
     if(!check(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0),L"StartOfStream"))return false;
+    // A few MFTs attach the sequence header only after streaming starts.
+    if(extradata_.empty()&&!readExtradata())return false;
     error_.clear();
     return true;
 }
@@ -311,7 +328,13 @@ bool MfVideoEncoder::openTransform(const EncoderConfig& config){
             log::warn("mf-encoder","no ICodecAPI on this MFT; bitrate settings are unavailable");
         }
         error_=L"MFT type/header negotiation failed";
+        // Missing SPS/PPS here is still a usable contract. Quick Sync (Arc and
+        // older Intel iGPUs) withholds MF_MT_MPEG_SEQUENCE_HEADER until the
+        // first output stream change; failing the candidate made every Intel
+        // record, replay and export fail before a frame was submitted.
         if(applyRateControl()&&setupTypes()&&readExtradata()){
+            if(extradata_.empty())
+                log::info("mf-encoder","sequence header deferred until the first output stream change");
             // ~2 s GOP: the first sample and every GOP boundary are forced,
             // which is what makes vendor MFTs emit their first output
             // (mfenc.c forces a key frame on the first sample and on I-frames).
@@ -434,23 +457,92 @@ bool MfVideoEncoder::setupTypes(){
     return true;
 }
 
+bool MfVideoEncoder::takeSequenceHeader(IMFAttributes* attributes){
+    if(!attributes)return false;
+    UINT32 size=0;
+    const HRESULT blob=attributes->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER,&size);
+    if(FAILED(blob)||size==0)return true;
+    std::vector<uint8_t> bytes(size);
+    if(FAILED(attributes->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER,bytes.data(),size,nullptr))){
+        log::error("mf-encoder","GetBlob(sequence header) failed");
+        error_=L"MFT sequence header is unreadable";
+        return false;
+    }
+    if(extradata_==bytes)return true;
+    extradata_=std::move(bytes);
+    log::info("mf-encoder",std::format("sequence header bytes={}",extradata_.size()));
+    return true;
+}
+
 bool MfVideoEncoder::readExtradata(){
     ComPtr<IMFMediaType> current;
     if(FAILED(transform_->GetOutputCurrentType(outputId_,&current))||!current){
         log::error("mf-encoder","GetOutputCurrentType failed");
+        error_=L"MFT output type is unavailable";
         return false;
     }
-    UINT32 size=0;
-    if(FAILED(current->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER,&size))||size==0){
-        log::error("mf-encoder","the MFT did not publish MF_MT_MPEG_SEQUENCE_HEADER (SPS/PPS)");
+    return takeSequenceHeader(current.Get());
+}
+
+// After MF_E_TRANSFORM_STREAM_CHANGE the sequence header is on the MFT's
+// advertised output type. Set that type (do not replace it with a blank one,
+// which drops the blob) and then read MF_MT_MPEG_SEQUENCE_HEADER.
+bool MfVideoEncoder::acceptStreamChange(){
+    ComPtr<IMFMediaType> withHeader,fallback;
+    const GUID want=hevc_?MFVideoFormat_HEVC:MFVideoFormat_H264;
+    for(DWORD index=0;index<32;++index){
+        ComPtr<IMFMediaType> advertised;
+        const HRESULT hr=transform_->GetOutputAvailableType(outputId_,index,&advertised);
+        if(hr==MF_E_NO_MORE_TYPES)break;
+        if(FAILED(hr)||!advertised){
+            log::warn("mf-encoder",std::format("GetOutputAvailableType index={} hr={}",index,hrName(hr)));
+            break;
+        }
+        GUID subtype{};
+        if(FAILED(advertised->GetGUID(MF_MT_SUBTYPE,&subtype))||!IsEqualGUID(subtype,want))continue;
+        UINT32 headerSize=0;
+        if(SUCCEEDED(advertised->GetBlobSize(MF_MT_MPEG_SEQUENCE_HEADER,&headerSize))&&headerSize>0){
+            if(!withHeader)withHeader=advertised;
+        }else if(!fallback)fallback=advertised;
+    }
+    bool applied=false;
+    if(withHeader){
+        const HRESULT hr=transform_->SetOutputType(outputId_,withHeader.Get(),0);
+        if(SUCCEEDED(hr)){outputType_=withHeader;applied=true;}
+        else log::info("mf-encoder",std::format("stream-change SetOutputType (with header) failed hr={}",hrName(hr)));
+    }
+    if(!applied&&fallback){
+        const HRESULT hr=transform_->SetOutputType(outputId_,fallback.Get(),0);
+        if(SUCCEEDED(hr)){outputType_=fallback;applied=true;}
+        else log::info("mf-encoder",std::format("stream-change SetOutputType failed hr={}",hrName(hr)));
+    }
+    if(!applied){
+        log::info("mf-encoder","stream change advertised no usable output type; renegotiating");
+        if(!setupTypes()){error_=L"MFT stream change renegotiation failed";return false;}
+    }
+    if(!check(transform_->GetOutputStreamInfo(outputId_,&outputInfo_),L"GetOutputStreamInfo"))return false;
+    outputProvidesSamples_=(outputInfo_.dwFlags&(MFT_OUTPUT_STREAM_PROVIDES_SAMPLES|MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES))!=0;
+    if(!readExtradata())return false;
+    // GetOutputCurrentType can lag the type that actually carries the blob.
+    if(extradata_.empty()&&withHeader&&!takeSequenceHeader(withHeader.Get()))return false;
+    if(extradata_.empty())
+        log::info("mf-encoder","sequence header still absent after the output stream change");
+    return true;
+}
+
+bool MfVideoEncoder::ensureExtradata(IMFSample* sample,const uint8_t* data,size_t size){
+    if(!extradata_.empty())return true;
+    if(sample&&!takeSequenceHeader(sample))return false;
+    if(extradata_.empty()&&!readExtradata())return false;
+    if(!extradata_.empty())return true;
+    auto recovered=annexBParameterSets(data,size,hevc_);
+    if(recovered.empty()){
+        log::error("mf-encoder","no SPS/PPS on the output type or in the encoded sample");
+        error_=L"The encoder did not provide a sequence header (SPS/PPS)";
         return false;
     }
-    extradata_.resize(size);
-    if(FAILED(current->GetBlob(MF_MT_MPEG_SEQUENCE_HEADER,extradata_.data(),size,nullptr))){
-        log::error("mf-encoder","GetBlob(sequence header) failed");
-        return false;
-    }
-    log::info("mf-encoder",std::format("sequence header bytes={}",extradata_.size()));
+    extradata_=std::move(recovered);
+    log::info("mf-encoder",std::format("sequence header recovered from Annex B bytes={}",extradata_.size()));
     return true;
 }
 
@@ -472,6 +564,14 @@ bool MfVideoEncoder::createOutputSample(IMFSample** sample){
     return true;
 }
 
+void MfVideoEncoder::pauseBetweenEventPolls(){
+    if(!eventPollTimer_)eventPollTimer_=CreateWaitableTimerExW(nullptr,nullptr,CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,TIMER_ALL_ACCESS);
+    LARGE_INTEGER due{};due.QuadPart=-2500; // 0.25 ms, relative, in 100 ns units
+    if(eventPollTimer_&&SetWaitableTimer(eventPollTimer_,&due,0,nullptr,nullptr,FALSE)&&
+       WaitForSingleObject(eventPollTimer_,2)!=WAIT_FAILED)return;
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+}
+
 bool MfVideoEncoder::waitEvents(){
     const auto start=GetTickCount64();
     for(;;){
@@ -484,7 +584,7 @@ bool MfVideoEncoder::waitEvents(){
                 log::error("mf-encoder","timeout waiting for an encoder MFT event");
                 return false;
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            pauseBetweenEventPolls();
             continue;
         }
         if(FAILED(hr)){
@@ -523,15 +623,24 @@ bool MfVideoEncoder::writeSample(IMFSample* sample){
     // Export: the ordinal frame index. Live recorder: microseconds.
     const int64_t index=liveTimestamps_?int64_t(time/10):llround(double(time)*double(fpsNum_)/double(fpsDen_)/double(kTicksPerSecond));
     UINT32 clean=0;
-    const bool key=SUCCEEDED(sample->GetUINT32(MFSampleExtension_CleanPoint,&clean))&&clean!=0;
+    bool key=SUCCEEDED(sample->GetUINT32(MFSampleExtension_CleanPoint,&clean))&&clean!=0;
+    // The muxer writes avcC/hvcC from headers() inside this callback when the
+    // sequence header was deferred, so the bytes have to be in place first.
+    if(!ensureExtradata(sample,data,length)){buffer->Unlock();return false;}
+    if(!key&&containsAnnexBIdr(data,length,hevc_))key=true;
     const bool accepted=writer_(data,length,index,key);
     buffer->Unlock();
-    if(!accepted)log::error("mf-encoder",std::format("mux rejected the encoded frame index={} bytes={}",index,length));
+    if(!accepted){
+        log::error("mf-encoder",std::format("mux rejected the encoded frame index={} bytes={}",index,length));
+        if(error_.empty())error_=L"The muxer rejected the encoded frame";
+    }
     else ++written_;
     return accepted;
 }
 
 bool MfVideoEncoder::drainOutputs(bool waitForOutput){
+    // One stream change is normal (Quick Sync). A loop means the MFT never settled.
+    int streamChanges=0;
     for(;;){
         if(async_){
             if(!haveOutput_){
@@ -554,16 +663,40 @@ bool MfVideoEncoder::drainOutputs(bool waitForOutput){
         const HRESULT hr=transform_->ProcessOutput(0,1,&out,&status);
         if(out.pEvents)out.pEvents->Release();
         haveOutput_=false;
+        // Quick Sync returns MF_E_TRANSFORM_STREAM_CHANGE (or the format-change
+        // status) on the first ProcessOutput and only then exposes SPS/PPS.
+        // Renegotiate before deciding the sample is undeliverable.
+        // FORMAT_CHANGE on a successful sample is only the deferred-header case.
+        // A later flag must not SetOutputType again on an MFT that already
+        // published SPS/PPS at open (AMD and NVIDIA hardware MFTs).
+        const bool formatChange=hr==MF_E_TRANSFORM_STREAM_CHANGE
+            ||(extradata_.empty()&&(out.dwStatus&MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE)!=0);
+        if(formatChange){
+            log::info("mf-encoder","stream change requested; renegotiating types");
+            if(++streamChanges>8){
+                log::error("mf-encoder","output stream change did not settle");
+                error_=L"MFT stream change did not settle";
+                if(provided)provided->Release();
+                if(out.pSample&&out.pSample!=provided)out.pSample->Release();
+                return false;
+            }
+            if(!acceptStreamChange()){
+                if(provided)provided->Release();
+                if(out.pSample&&out.pSample!=provided)out.pSample->Release();
+                return false;
+            }
+            if(FAILED(hr)){
+                if(provided)provided->Release();
+                if(out.pSample&&out.pSample!=provided)out.pSample->Release();
+                // The HaveOutput event is not repeated. ProcessOutput again.
+                haveOutput_=true;
+                continue;
+            }
+        }
         if(hr==MF_E_TRANSFORM_NEED_MORE_INPUT){
             if(provided)provided->Release();
             if(draining_)drainingDone_=true;
             return true;
-        }
-        if(hr==MF_E_TRANSFORM_STREAM_CHANGE){
-            if(provided)provided->Release();
-            log::info("mf-encoder","stream change requested; renegotiating types");
-            if(!setupTypes()||!readExtradata())return false;
-            continue;
         }
         if(FAILED(hr)){
             if(provided)provided->Release();
@@ -586,9 +719,11 @@ bool MfVideoEncoder::convertToNv12(unsigned frameSlot,bool generated){
     auto* list=ring_->acquireNext(slot,status);
     if(!list)return false;
     auto* color=generated?graph_->generatedFrameResource(frameSlot):graph_->videoFrameResource(frameSlot);
-    states_.transition(list,color,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    states_.transition(list,y_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    states_.transition(list,uv_.Get(),D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    states_.transitionGroup(list, {
+        {color, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE},
+        {y_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS},
+        {uv_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS},
+    });
     // reserved.y = output dither step (see NvencD3D12Encoder): the Media
     // Foundation encoder must dither a graded frame exactly like the NVENC path
     // so preview/export stay consistent.
@@ -597,10 +732,12 @@ bool MfVideoEncoder::convertToNv12(unsigned frameSlot,bool generated){
     list->Dispatch((width_+15)/16,(height_+15)/16,1);
     states_.uavBarrier(list,y_.Get());
     states_.uavBarrier(list,uv_.Get());
-    states_.transition(list,y_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
-    states_.transition(list,uv_.Get(),D3D12_RESOURCE_STATE_COPY_SOURCE);
-    states_.transition(list,yRead_.Get(),D3D12_RESOURCE_STATE_COPY_DEST);
-    states_.transition(list,uvRead_.Get(),D3D12_RESOURCE_STATE_COPY_DEST);
+    states_.transitionGroup(list, {
+        {y_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE},
+        {uv_.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE},
+        {yRead_.Get(), D3D12_RESOURCE_STATE_COPY_DEST},
+        {uvRead_.Get(), D3D12_RESOURCE_STATE_COPY_DEST},
+    });
     auto copyPlane=[&](ID3D12Resource* source,ID3D12Resource* destination,UINT pitch,UINT rows,UINT planeWidth){
         D3D12_TEXTURE_COPY_LOCATION from{},to{};
         from.pResource=source;from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;from.SubresourceIndex=0;
@@ -625,29 +762,26 @@ bool MfVideoEncoder::convertToNv12(unsigned frameSlot,bool generated){
             return false;
         }
     }
-    for(unsigned plane=0;plane<2;++plane){
-        void* mapped=nullptr;
-        ID3D12Resource* resource=plane?uvRead_.Get():yRead_.Get();
-        const UINT pitch=plane?uvPitch_:yPitch_;
-        const uint32_t rows=plane?height_/2:height_;
-        if(FAILED(resource->Map(0,nullptr,&mapped)))return false;
-        uint8_t* destination=plane?packed_.data()+size_t(width_)*height_:packed_.data();
-        for(uint32_t row=0;row<rows;++row){
-            std::memcpy(destination+size_t(row)*width_,static_cast<const uint8_t*>(mapped)+size_t(row)*pitch,width_);
-        }
-        resource->Unmap(0,nullptr);
-    }
     return true;
 }
 
-bool MfVideoEncoder::sampleFromPacked(int64_t pts,IMFSample** sample){
+bool MfVideoEncoder::sampleFromReadback(int64_t pts,IMFSample** sample){
+    const size_t bytes=veyra::source::tightNv12Bytes(width_,height_);
     ComPtr<IMFMediaBuffer> buffer;
-    if(FAILED(MFCreateMemoryBuffer(DWORD(packed_.size()),&buffer)))return false;
+    if(FAILED(MFCreateMemoryBuffer(DWORD(bytes),&buffer)))return false;
     BYTE* data=nullptr;
     if(FAILED(buffer->Lock(&data,nullptr,nullptr)))return false;
-    std::memcpy(data,packed_.data(),packed_.size());
+    void* yMapped=nullptr;void* uvMapped=nullptr;
+    const HRESULT yHr=yRead_->Map(0,nullptr,&yMapped);
+    const HRESULT uvHr=SUCCEEDED(yHr)?uvRead_->Map(0,nullptr,&uvMapped):E_FAIL;
+    const bool mapped=SUCCEEDED(yHr)&&SUCCEEDED(uvHr)&&yMapped&&uvMapped;
+    if(mapped)veyra::source::packTightNv12(data,static_cast<const uint8_t*>(yMapped),yPitch_,static_cast<const uint8_t*>(uvMapped),uvPitch_,width_,height_);
+    const D3D12_RANGE none{0,0};
+    if(SUCCEEDED(uvHr))uvRead_->Unmap(0,&none);
+    if(SUCCEEDED(yHr))yRead_->Unmap(0,&none);
     buffer->Unlock();
-    buffer->SetCurrentLength(DWORD(packed_.size()));
+    if(!mapped)return false;
+    buffer->SetCurrentLength(DWORD(bytes));
     ComPtr<IMFSample> created;
     if(FAILED(MFCreateSample(&created))||FAILED(created->AddBuffer(buffer.Get())))return false;
     const LONGLONG time=pts*kTicksPerSecond*fpsDen_/fpsNum_;
@@ -669,7 +803,7 @@ bool MfVideoEncoder::encode(unsigned frameSlot,bool generated,int64_t pts){
     }
     if(!convertToNv12(frameSlot,generated))return false;
     IMFSample* sample=nullptr;
-    if(!sampleFromPacked(pts,&sample))return false;
+    if(!sampleFromReadback(pts,&sample))return false;
     return submitSample(sample);
 }
 
@@ -714,6 +848,7 @@ bool MfVideoEncoder::openLive(uint32_t width,uint32_t height,const EncoderConfig
     if(!check(transform_->ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH,0),L"Flush"))return false;
     if(!check(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,0),L"BeginStreaming"))return false;
     if(!check(transform_->ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM,0),L"StartOfStream"))return false;
+    if(extradata_.empty()&&!readExtradata())return false;
     error_.clear();
     return true;
 }
@@ -733,9 +868,7 @@ bool MfVideoEncoder::encodeNv12(const uint8_t* y,uint32_t yPitch,const uint8_t* 
     if(FAILED(MFCreateMemoryBuffer(size,&buffer))){error_=L"MFCreateMemoryBuffer failed";return false;}
     BYTE* data=nullptr;
     if(FAILED(buffer->Lock(&data,nullptr,nullptr))){error_=L"IMFMediaBuffer::Lock failed";return false;}
-    for(uint32_t row=0;row<height_;++row)std::memcpy(data+size_t(row)*width_,y+size_t(row)*yPitch,width_);
-    uint8_t* chroma=data+size_t(width_)*height_;
-    for(uint32_t row=0;row<height_/2;++row)std::memcpy(chroma+size_t(row)*width_,uv+size_t(row)*uvPitch,width_);
+    veyra::source::packTightNv12(data,y,yPitch,uv,uvPitch,width_,height_);
     buffer->Unlock();
     buffer->SetCurrentLength(size);
     ComPtr<IMFSample> created;
@@ -784,6 +917,7 @@ void MfVideoEncoder::close(){
     convert_=ComputePass{};
     y_.Reset();uv_.Reset();yRead_.Reset();uvRead_.Reset();
     if(fenceEvent_){CloseHandle(fenceEvent_);fenceEvent_=nullptr;}
+    if(eventPollTimer_){CloseHandle(eventPollTimer_);eventPollTimer_=nullptr;}
     if(mfAcquired_){releaseMediaFoundation();mfAcquired_=false;}
 }
 } // namespace
