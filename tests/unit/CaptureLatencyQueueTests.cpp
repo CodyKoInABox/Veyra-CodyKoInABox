@@ -12,7 +12,9 @@ int main() {
     using veyra::engine::liveCaptureScheduleDeadline;
     using veyra::source::CaptureBufferMode;
     using veyra::source::CapturePacketOverflow;
+    using veyra::source::captureBufferForUltraLowSeed;
     using veyra::source::captureCompressedQueueLimit;
+    using veyra::source::captureDesiredVideoBuffers;
     using veyra::source::captureMjpegQueueLimit;
     using veyra::source::capturePacketOverflow;
     using veyra::source::captureSinkVideoBuffers;
@@ -29,6 +31,18 @@ int main() {
               captureSinkVideoBuffers(CaptureBufferMode::DriverDefault, 1920, 1080, true) == 4 &&
               captureSinkVideoBuffers(CaptureBufferMode::Auto, 2560, 1440, false) == 3,
           "1080p auto allocator floor stays 2; minimum 1; driver default unchanged");
+
+    check(captureBufferForUltraLowSeed(1280, 720) == CaptureBufferMode::Minimum &&
+              captureBufferForUltraLowSeed(1920, 1080) == CaptureBufferMode::Minimum &&
+              captureBufferForUltraLowSeed(1920, 1081) == CaptureBufferMode::Auto &&
+              captureBufferForUltraLowSeed(1921, 1080) == CaptureBufferMode::Auto &&
+              captureBufferForUltraLowSeed(2560, 1440) == CaptureBufferMode::Auto &&
+              captureBufferForUltraLowSeed(0, 1080) == CaptureBufferMode::Auto &&
+              captureBufferForUltraLowSeed(1920, 0) == CaptureBufferMode::Auto,
+          "UltraLow seed picks Minimum at <=1080p and Auto above 1080p or unknown size");
+    check(captureDesiredVideoBuffers(captureBufferForUltraLowSeed(1920, 1080), 1920, 1080) == 1 &&
+              captureDesiredVideoBuffers(captureBufferForUltraLowSeed(2560, 1440), 2560, 1440) == 3,
+          "UltraLow seed depth is 1 at 1080p and Auto's 3 above 1080p");
 
     check(captureCompressedQueueLimit(CaptureBufferMode::Auto, 1920, 1080, true) == 2 &&
               captureCompressedQueueLimit(CaptureBufferMode::Minimum, 1920, 1080, true) == 1 &&

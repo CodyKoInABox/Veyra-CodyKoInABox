@@ -74,6 +74,20 @@ int main() {
     check(profile.nrRuntime == NrRuntime::NvidiaOriginal, "NR runtime choice is left alone");
     check(!profile.dlssgLite && !profile.vfgAutoRegulate && !profile.hudLock, "lite FG, VFG auto and HUD lock stay off");
     check(profile.flow == FlowQuality::Balanced && profile.fgMotionRefine, "flow stays balanced and refine stays available");
+    check(profile.captureBuffer == veyra::source::CaptureBufferMode::Minimum,
+          "1080p UltraLow fresh seed selects the 1-frame capture buffer");
+    check(veyra::source::captureBufferForUltraLowSeed(long(kRtx4060TiCaptureWidth), long(kRtx4060TiCaptureHeight)) ==
+                  veyra::source::CaptureBufferMode::Minimum &&
+              veyra::source::captureBufferForUltraLowSeed(1280, 720) == veyra::source::CaptureBufferMode::Minimum &&
+              veyra::source::captureBufferForUltraLowSeed(1920, 1080) == veyra::source::CaptureBufferMode::Minimum &&
+              veyra::source::captureBufferForUltraLowSeed(1920, 1081) == veyra::source::CaptureBufferMode::Auto &&
+              veyra::source::captureBufferForUltraLowSeed(1921, 1080) == veyra::source::CaptureBufferMode::Auto &&
+              veyra::source::captureBufferForUltraLowSeed(2560, 1440) == veyra::source::CaptureBufferMode::Auto &&
+              veyra::source::captureBufferForUltraLowSeed(3840, 2160) == veyra::source::CaptureBufferMode::Auto &&
+              veyra::source::captureBufferForUltraLowSeed(0, 0) == veyra::source::CaptureBufferMode::Auto,
+          "UltraLow seed is Minimum at <=1080p and Auto above it or when extent is unknown");
+    check(veyra::source::captureDesiredVideoBuffers(profile.captureBuffer, 1920, 1080) == 1,
+          "seeded Minimum asks the pin for one buffer at 1080p");
     check(enhancementBudgetMs(60) * 60 == 800.0, "60 fps budget is 800/60 ms");
     check(enhancementBudgetMs(60) < 1000.0 / 60, "budget is inside the 60 fps interval");
     check(rtx4060TiLiveFgMultiplier() == 2, "60 fps on 200 Hz selects VFG 2x");

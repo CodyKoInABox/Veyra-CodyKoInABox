@@ -45,6 +45,8 @@ inline constexpr uint32_t kRtx4060TiVideoSrQuality = 1;
 inline constexpr uint32_t kRtx4060TiPanelWidth = 2560;
 inline constexpr uint32_t kRtx4060TiPanelHeight = 1440;
 inline constexpr double kRtx4060TiPanelHz = 200;
+inline constexpr uint32_t kRtx4060TiCaptureWidth = 1920;
+inline constexpr uint32_t kRtx4060TiCaptureHeight = 1080;
 inline constexpr double kRtx4060TiCaptureFps = 60;
 
 // Largest named SR target that fits inside the panel. A larger target is the
@@ -114,6 +116,9 @@ inline constexpr bool isRtx4060Ti8Gb(uint32_t vendorId, uint32_t deviceId, uint6
 // Does not change the frame-generation backend or the NR runtime: the caller
 // has already chosen those from the adapter. Turning the multiplier to 1
 // leaves that backend selected for when the user opts in.
+// Capture buffer: UltraLow presentation pairs with Minimum at this profile's
+// 1080p Ripsaw session (captureBufferForUltraLowSeed). A saved captureBufferMode
+// preference or chain session replaces the seed.
 inline void applyRtx4060TiFreshProfile(EnhancementSettings& settings) {
     settings.nr = false;
     settings.sr = false;
@@ -138,6 +143,8 @@ inline void applyRtx4060TiFreshProfile(EnhancementSettings& settings) {
     settings.hudLock = false;
     settings.flow = FlowQuality::Balanced;
     settings.fgMotionRefine = true;
+    settings.captureBuffer = source::captureBufferForUltraLowSeed(
+        long(kRtx4060TiCaptureWidth), long(kRtx4060TiCaptureHeight));
 }
 
 // Fresh presentation when no presentation map is saved. A saved map wins.
