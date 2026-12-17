@@ -40,6 +40,17 @@ constexpr long captureDesiredVideoBuffers(CaptureBufferMode mode, long width, lo
     return 0;
 }
 
+// Fresh UltraLow capture seed. Same resolution cut as Auto's buffer count:
+// one pin buffer at 1080p and below (shorter device-side queue), Auto above
+// 1080p so USB fill time still has headroom. Unknown extent stays Auto.
+// Persisted prefs and saved sessions replace this; it does not override a
+// mode the user already chose.
+constexpr CaptureBufferMode captureBufferForUltraLowSeed(long width, long height) {
+    if (width <= 0 || height <= 0) return CaptureBufferMode::Auto;
+    return (width > 1920 || height > 1080) ? CaptureBufferMode::Auto
+                                           : CaptureBufferMode::Minimum;
+}
+
 // Pools the sink used to require even when the policy above asked for fewer.
 // Uncompressed direct-connect required 3; compressed required 4.
 constexpr long captureHistoricalVideoBuffers(bool compressed) { return compressed ? 4 : 3; }
