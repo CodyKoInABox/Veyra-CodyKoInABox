@@ -1821,6 +1821,8 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
   add_dependencies(veyra_qml_ui veyra_version_compare_tests veyra_slowmo_delay_tests veyra_image_quality_tests)
   # Header-only suites from upstream 2.2.5, built with the player so Windows CI runs them.
   add_dependencies(veyra_qml_ui veyra_content_peak_tests veyra_hotkey_cycle_tests)
+  # ContentRate / UltraLow pictureCompare policy: registered in ctest, built with the player.
+  add_dependencies(veyra_qml_ui veyra_capture_picture_compare_tests)
   if(TARGET veyra_gpu_overlay_tests)
     add_dependencies(veyra_qml_ui veyra_gpu_overlay_tests)
   endif()
