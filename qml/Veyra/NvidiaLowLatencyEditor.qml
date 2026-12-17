@@ -28,7 +28,7 @@ ColumnLayout {
         label: qsTr("Capture Latency Profile")
         hintBelow: true
         hint: Number(root.backend.latencyProfile || 0) === 1
-            ? qsTr("Ultra-Low Latency: bypasses non-FG jitter buffering and trims the FG lag reserve so frames are presented earlier")
+            ? qsTr("Ultra-Low Latency: bypasses non-FG jitter buffering, trims the FG lag reserve, and skips the CUDA slice Present hold so frames are presented earlier")
             : (Number(root.backend.latencyProfile || 0) === 2
                 ? qsTr("Smooth Anti-Jitter: full pacing buffer and reserve, ideal for movies or jittery USB capture cards")
                 : qsTr("Balanced Low Latency: default recommendation balancing ultra-low latency and frame pacing stability"))

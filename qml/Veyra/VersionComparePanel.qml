@@ -23,6 +23,8 @@ ColumnLayout {
     readonly property var rows: compare ? (compare.results || []) : []
     readonly property bool bothMeasured: !!original.measured && !!fork.measured
     readonly property bool canCompare: bothMeasured && rows.length > 0
+    // Full write-up on GitHub Pages; the in-app card only summarises headlines.
+    readonly property string differencesUrl: "https://codykoinabox.github.io/Veyra-CodyKoInABox/differences.html"
     spacing: 12
     Layout.fillWidth: true
 
@@ -116,6 +118,130 @@ ColumnLayout {
         font.family: Theme.fontUi
         font.pixelSize: Theme.fsBody
         wrapMode: Text.WordWrap
+    }
+
+    // Compact overview of this fork vs original Veyra. Full write-up lives on
+    // GitHub Pages (differences.html); this card only summarises the headline
+    // latency and performance numbers so the Compare tab has context before a run.
+    VGroup {
+        id: whatsDifferent
+        objectName: "compare-whats-different"
+        property bool open: false
+
+        VRow {
+            label: qsTr("What's Different vs Original Veyra")
+            hint: qsTr("Documented latency and performance changes in this fork")
+            Row {
+                spacing: 8
+                VButton {
+                    objectName: "compare-differences-page"
+                    ghost: true
+                    text: qsTr("Full page")
+                    tip: qsTr("Open the Differences page in your browser")
+                    onClicked: Qt.openUrlExternally(panel.differencesUrl)
+                }
+                VButton {
+                    objectName: "compare-whats-different-toggle"
+                    text: whatsDifferent.open ? qsTr("Collapse") : qsTr("Show")
+                    onClicked: whatsDifferent.open = !whatsDifferent.open
+                }
+            }
+        }
+
+        ColumnLayout {
+            objectName: "compare-whats-different-body"
+            visible: whatsDifferent.open
+            Layout.fillWidth: true
+            Layout.leftMargin: 2
+            Layout.rightMargin: 2
+            Layout.bottomMargin: 10
+            spacing: 10
+
+            Text {
+                Layout.fillWidth: true
+                text: qsTr("This fork keeps one live path and tunes it for capture-to-display delay. Against original Veyra 2.2.4 on the documented PC (one 60 s run each, same preset), the medians were:")
+                color: Theme.t2
+                font.family: Theme.fontUi
+                font.pixelSize: Theme.fsSmall
+                wrapMode: Text.WordWrap
+            }
+
+            Flow {
+                Layout.fillWidth: true
+                spacing: 8
+                Repeater {
+                    model: [
+                        { value: qsTr("7×"), label: qsTr("lower display delay"), kind: "ok" },
+                        { value: qsTr("−17%"), label: qsTr("GPU load"), kind: "ok" },
+                        { value: qsTr("−35%"), label: qsTr("RAM"), kind: "ok" },
+                        { value: qsTr("+919 MiB"), label: qsTr("video memory, worse"), kind: "warn" }
+                    ]
+                    delegate: Rectangle {
+                        required property var modelData
+                        readonly property color tone: modelData.kind === "warn" ? Theme.warn : Theme.ok
+                        implicitWidth: Math.max(valueLabel.implicitWidth, captionLabel.implicitWidth) + 20
+                        implicitHeight: valueLabel.implicitHeight + captionLabel.implicitHeight + 16
+                        radius: 8
+                        color: modelData.kind === "warn"
+                               ? Qt.rgba(Theme.warn.r, Theme.warn.g, Theme.warn.b, 0.10)
+                               : Theme.okGlow
+                        border.width: 1
+                        border.color: Qt.rgba(tone.r, tone.g, tone.b, 0.28)
+                        Column {
+                            anchors.centerIn: parent
+                            spacing: 1
+                            Text {
+                                id: valueLabel
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                text: modelData.value
+                                color: tone
+                                font.family: Theme.fontUi
+                                font.pixelSize: Theme.fsH3
+                                font.weight: Font.DemiBold
+                                font.variableAxes: Theme.axesDemiBold
+                            }
+                            Text {
+                                id: captionLabel
+                                anchors.horizontalCenter: parent.horizontalCenter
+                                text: modelData.label
+                                color: Theme.t2
+                                font.family: Theme.fontUi
+                                font.pixelSize: Theme.fsEyebrow
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text {
+                Layout.fillWidth: true
+                text: qsTr("Also removed: audio, recording, subtitles and every frame-generation backend except NVIDIA VFG. Super resolution is RTX Video SR tiers 1–4 only. One machine and one run each — PresentMon display times are estimates, not a camera reading.")
+                color: Theme.t3
+                font.family: Theme.fontUi
+                font.pixelSize: Theme.fsEyebrow
+                wrapMode: Text.WordWrap
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                VButton {
+                    objectName: "compare-differences-link"
+                    primary: true
+                    text: qsTr("Open Differences page")
+                    tip: panel.differencesUrl
+                    onClicked: Qt.openUrlExternally(panel.differencesUrl)
+                }
+                Text {
+                    Layout.fillWidth: true
+                    text: qsTr("Opens in your browser · full tables, PRs and notes")
+                    color: Theme.t3
+                    font.family: Theme.fontUi
+                    font.pixelSize: Theme.fsEyebrow
+                    wrapMode: Text.WordWrap
+                }
+            }
+        }
     }
 
     VGroup {

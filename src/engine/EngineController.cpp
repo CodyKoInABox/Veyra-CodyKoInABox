@@ -35,6 +35,7 @@
 #include "veyra/engine/LiveContentLagReserve.h"
 #include "veyra/engine/RealtimePreviewScheduling.h"
 #include "veyra/engine/CaptureHalfRate.h"
+#include "veyra/engine/CapturePictureCompare.h"
 #include "veyra/engine/ContentDedup.h"
 #include "veyra/engine/CapturePreviewClock.h"
 #include "veyra/engine/CaptureReconnectBudget.h"
@@ -3713,8 +3714,12 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     !presentSinkFrameGeneration(options.settings.frameGenerationBackend)&&!legacyAutoCaptureTiming&&
                     !legacyLivePacing&&adaptiveCapturePhase&&!options.settings.pacingRepair;
                 // The callback compares whole pictures only while dedup or the 60->30 phase needs them.
+                // UltraLow keeps that capture-path compare off (CapturePictureCompare.h).
                 // Also retain first unread copy for 60->30 compatible mode (#401) so repeats don't overwrite the new frame.
-                if(physicalCapture)captureSource.setPictureCompare(dedupActive||halfRate,captureCadenceRepair||(halfRate&&skipHalfRateRepeats));
+                const auto pictureCompare=capturePictureComparePolicy(
+                    dedupActive,halfRate,captureCadenceRepair,skipHalfRateRepeats,
+                    presentationEffective.latencyProfile==LatencyProfile::UltraLow);
+                if(physicalCapture)captureSource.setPictureCompare(pictureCompare.enabled,pictureCompare.retainFirstUnread);
                 const bool hasDriverPts=!pkt.pts.isUnknown();
                 const int64_t driverPts100ns=hasDriverPts?pkt.pts.to100ns():0;
                 const auto capturePeriod=liveSourceInterval100ns(pipeline::Rational::unknown(),activeSource->info().averageFps);
@@ -5190,7 +5195,8 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                         auto prepareAhead=[&](const pipeline::BatchFrame& item,bool generated){
                             if((!isCapture&&!fileGpuHeadroom)||s.prepared==s.next+1||!item.lease)return false;
                             // Its blit would land in the slice window: leave it to a later step or the present.
-                            if(sliceGuard.holdUntil(graph->vfgCudaRunStartHost100ns(),host100ns())>0){++slicePrepareSkips;return false;}
+                            // UltraLow skips the intentional hold (cudaSliceGuardIntentionalHold).
+                            if(sliceGuard.holdUntil(graph->vfgCudaRunStartHost100ns(),host100ns(),!ultraLowLatency)>0){++slicePrepareSkips;return false;}
                             presenter->reflexFrame(watch->reflexFrame);
                             presenter->observeHdrCoverage(hdrCoverageObserved_.load());
                             if(presenter->prepareAhead(ctx,ring,*graph,item.lease->slot,generated,item.lease->referencesValid,comparisonMode_,comparisonBase_,comparisonSplit_,item.identity,previewView(),item.pts100ns)){
@@ -5572,14 +5578,16 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                             {
                                 if(s.sliceHoldFor!=s.next+1){s.sliceHoldFor=s.next+1;s.sliceHolds=0;}
                                 const auto sliceNow=host100ns();
-                                const auto hold=sliceGuard.holdUntil(graph->vfgCudaRunStartHost100ns(),sliceNow);
+                                // Balanced/Smooth keep the HAGS window; UltraLow opts out of the
+                                // intentional hold (probe calibration still applies).
+                                const auto hold=sliceGuard.holdUntil(graph->vfgCudaRunStartHost100ns(),sliceNow,!ultraLowLatency);
                                 const bool nativeCudaVfgActive=options.fg&&
                                     options.settings.frameGenerationBackend==FrameGenerationBackend::Vfg&&
                                     !graph->amdVfgActive();
                                 if(nativeCudaVfgActive&&sliceNow>=nextSliceLog){
                                     nextSliceLog=sliceNow+100000000;
-                                    veyra::log::info("cuda-slice-guard",std::format("enabled={} windowMs={:.2f}-{:.2f} probeMs={:.2f} holds={} prepareSkips={} (session totals; host time from the VFG CUDA run start)",
-                                        sliceGuard.enabled,double(sliceGuard.lo100ns)/10000,double(sliceGuard.hi100ns)/10000,double(sliceGuard.probe100ns)/10000,
+                                    veyra::log::info("cuda-slice-guard",std::format("enabled={} intentional={} ultraLow={} windowMs={:.2f}-{:.2f} probeMs={:.2f} holds={} prepareSkips={} (session totals; host time from the VFG CUDA run start)",
+                                        sliceGuard.enabled,!ultraLowLatency,ultraLowLatency?1:0,double(sliceGuard.lo100ns)/10000,double(sliceGuard.hi100ns)/10000,double(sliceGuard.probe100ns)/10000,
                                         sliceHoldCount,slicePrepareSkips));
                                 }
                                 // A held display-locked frame must still make its refresh.

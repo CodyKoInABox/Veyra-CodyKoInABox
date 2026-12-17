@@ -14,9 +14,10 @@
         property var s: null
         onTriggered: {
             ++ticks
-            if (ticks === 2) { veyra.volume = 0.8; root.goPage("set"); settingsPage.section = "audio" }
+            // Settings → Audio was removed with its nav ID; exercise the cinema volume slider instead.
+            if (ticks === 2) { veyra.volume = 0.8; root.goPage("pro") }
             if (ticks === 4) {
-                s = uitestFind(root.contentItem, "settings-volume")
+                s = uitestFind(root.contentItem, "cine-volume")
                 if (!s) { veyra.logUi("uitest", "UITEST_FAIL no slider"); running = false; return }
                 const p = s.mapToGlobal(s.trackWidth * 0.25, s.height / 2)
                 veyra.logUi("uitest", "UITEST_DCLICK " + p.x + " " + p.y)

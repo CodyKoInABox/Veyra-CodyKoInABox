@@ -184,7 +184,9 @@ public:
     double displayRefreshHz()const{return displayRefreshHz_;}
     // The owner re-reads the monitor after a move or mode change.
     void setDisplayRefreshHz(double hz);
-    bool configurePacing(bool enabled,bool vsync,bool tearing);
+    // ultraLow with active tearing selects DXGI maximumFrameLatency 2
+    // (PresentLatency.h); VSync wait stays at 1, all other paths stay at 3.
+    bool configurePacing(bool enabled,bool vsync,bool tearing,bool ultraLow=false);
     // Acquires one present of display-queue capacity (the frame latency
     // object) while pacing; the next Present consumes it. Never blocks with
     // ms=0. True when not pacing.
@@ -277,6 +279,7 @@ private:
     bool shutdownCalled_ = false;
     HANDLE latencyHandle_=nullptr;
     bool pacing_=false,capacityAcquired_=false;
+    bool ultraLowLatency_=false;
     bool verifyRecoveredSignal_=false;
     bool occluded_=false;
     std::optional<UINT> retiredPresentCount()const;

@@ -341,11 +341,6 @@ Window {
                 onRequestDiagnostics: perfDialog.open()
                 onRequestControllerPanel: root.toggleControllerPanel()
                 onRequestNrTuning: (idx, tab) => nrTuningWindow.openLayer(idx, tab)
-                onRequestSettingsSection: sec => {
-                    root.settingsSection = sec
-                    if (root.settingsPage) root.settingsPage.section = sec
-                    root.goPage("set")
-                }
             }
         }
         Loader {

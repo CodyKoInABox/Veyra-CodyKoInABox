@@ -265,6 +265,13 @@ target_include_directories(veyra_generated_frame_pool_tests PRIVATE ${CMAKE_CURR
 veyra_apply_warnings(veyra_generated_frame_pool_tests)
 add_test(NAME veyra_generated_frame_pool COMMAND veyra_generated_frame_pool_tests)
 
+# Capture-path pictureCompare arming for ContentRate / UltraLow. Header only.
+add_executable(veyra_capture_picture_compare_tests tests/unit/CapturePictureCompareTests.cpp)
+target_compile_features(veyra_capture_picture_compare_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_capture_picture_compare_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+veyra_apply_warnings(veyra_capture_picture_compare_tests)
+add_test(NAME veyra_capture_picture_compare COMMAND veyra_capture_picture_compare_tests)
+
 # Settings -> Compare with original: CSV reading and the side-by-side numbers,
 # checked against tools/measurement_harness/host_compare.py. Header only, no Qt.
 add_executable(veyra_version_compare_tests tests/unit/VersionCompareReportTests.cpp)
@@ -305,6 +312,9 @@ veyra_apply_warnings(veyra_vsr_vfg_hot_path_tests)
 add_executable(veyra_cpu_thread_policy_tests tests/unit/CpuThreadPolicyTests.cpp)
 target_compile_features(veyra_cpu_thread_policy_tests PRIVATE cxx_std_20)
 target_include_directories(veyra_cpu_thread_policy_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# Out-of-tree CI builds (e.g. C:/b) need an absolute path to scan VfgBackend.cpp.
+target_compile_definitions(veyra_cpu_thread_policy_tests PRIVATE
+  "VEYRA_SOURCE_DIR=R\"(${CMAKE_CURRENT_SOURCE_DIR})\"")
 veyra_apply_warnings(veyra_cpu_thread_policy_tests)
 
 add_executable(veyra_flow_adapt_policy_tests tests/unit/FlowAdaptPolicyTests.cpp)
@@ -1823,6 +1833,8 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
   add_dependencies(veyra_qml_ui veyra_generated_frame_pool_tests)
   # Header-only suites from upstream 2.2.5, built with the player so Windows CI runs them.
   add_dependencies(veyra_qml_ui veyra_content_peak_tests veyra_hotkey_cycle_tests)
+  # ContentRate / UltraLow pictureCompare policy: registered in ctest, built with the player.
+  add_dependencies(veyra_qml_ui veyra_capture_picture_compare_tests)
   if(TARGET veyra_gpu_overlay_tests)
     add_dependencies(veyra_qml_ui veyra_gpu_overlay_tests)
   endif()
