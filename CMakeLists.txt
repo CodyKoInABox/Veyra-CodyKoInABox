@@ -305,6 +305,9 @@ veyra_apply_warnings(veyra_vsr_vfg_hot_path_tests)
 add_executable(veyra_cpu_thread_policy_tests tests/unit/CpuThreadPolicyTests.cpp)
 target_compile_features(veyra_cpu_thread_policy_tests PRIVATE cxx_std_20)
 target_include_directories(veyra_cpu_thread_policy_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+# Out-of-tree CI builds (e.g. C:/b) need an absolute path to scan VfgBackend.cpp.
+target_compile_definitions(veyra_cpu_thread_policy_tests PRIVATE
+  "VEYRA_SOURCE_DIR=R\"(${CMAKE_CURRENT_SOURCE_DIR})\"")
 veyra_apply_warnings(veyra_cpu_thread_policy_tests)
 
 add_executable(veyra_flow_adapt_policy_tests tests/unit/FlowAdaptPolicyTests.cpp)

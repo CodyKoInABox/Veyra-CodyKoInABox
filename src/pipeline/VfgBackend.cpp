@@ -220,7 +220,9 @@ struct VfgBackend::Impl {
         return launchValue[slot].load(std::memory_order_acquire)==value?launchHost[slot].load(std::memory_order_relaxed):0;
     }
     void watchRuns(){
-        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_TIME_CRITICAL);
+        // Same Playback schedule as the CUDA worker. TIME_CRITICAL is forbidden by
+        // CpuThreadPolicy: the realtime band starves capture/present/UI threads.
+        const veyra::base::ThreadScheduleScope schedule(veyra::base::ThreadRole::VfgWorker);
         HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         if(!event)return;
         const auto waitFence=[&](ID3D12Fence* fence,uint64_t value)->bool{
