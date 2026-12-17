@@ -34,9 +34,9 @@
 
 <section class="compare-band" aria-labelledby="results">
 <div class="wrap">
-<span class="kicker">Measured results · 6–7 December 2026</span>
-<h2 id="results">This fork versus original Veyra 2.2.4</h2>
-<p class="lead lead-tight">One 60-second run each, same preset, on the documented PC: a PlayStation 5 playing GTA 6 through a Razer Ripsaw (2016) at 1080p60, Windows 10, i9-9900K, RTX 4060 Ti 8 GB, 2560×1440 200 Hz VRR. Values are medians (p50) from Settings → <strong>Compare with original</strong>, using PresentMon and nvidia-smi.</p>
+<span class="kicker">Measured results · 6–7 December 2026 · vs official 2.2.4</span>
+<h2 id="results">This fork versus official Veyra 2.2.4</h2>
+<p class="lead lead-tight">One 60-second run each, same preset, on the documented PC: a PlayStation 5 playing GTA 6 through a Razer Ripsaw (2016) at 1080p60, Windows 10, i9-9900K, RTX 4060 Ti 8 GB, 2560×1440 200 Hz VRR. Values are medians (p50) from Settings → <strong>Compare with original</strong>, using PresentMon and nvidia-smi. The fork base is now upstream <strong>2.2.5</strong>; these figures have <strong>not</strong> been re-measured against official 2.2.5 yet.</p>
 <div class="statgrid">
 <div class="statcard"><b>7×</b><span class="label">lower display delay</span><span class="detail">0.42 ms vs 3.04 ms (PresentMon estimate)</span></div>
 <div class="statcard"><b>−17%</b><span class="label">GPU load</span><span class="detail">24% vs 29% of the whole card</span></div>
@@ -44,7 +44,7 @@
 <div class="statcard is-worse"><b>+919 MiB</b><span class="label">video memory, worse</span><span class="detail">3320 MiB vs 2401 MiB on the 8 GB card</span></div>
 </div>
 <div class="tablewrap"><table class="compare-table">
-<thead><tr><th>Metric</th><th>Original 2.2.4</th><th>This fork</th><th>Change</th></tr></thead>
+<thead><tr><th>Metric</th><th>Official 2.2.4</th><th>This fork</th><th>Change</th></tr></thead>
 <tbody>
 <tr><td>Frame interval</td><td>16.80 ms</td><td>16.80 ms</td><td class="same">Same 60 fps (worst frame 33.1 vs 18.6 ms)</td></tr>
 <tr><td>Present to displayed (PresentMon estimate)</td><td>3.04 ms</td><td>0.42 ms</td><td class="better">About 7× lower (p95 5.25 vs 0.51 ms)</td></tr>
@@ -58,7 +58,7 @@
 </tbody>
 </table></div>
 <div class="compare-notes">
-<p>This is one machine and one run each. The display time is PresentMon's estimate, not a camera or photodetector reading. GPU figures cover the whole card.</p>
+<p>This is one machine and one run each, measured against <strong>official Veyra 2.2.4</strong> before the upstream 2.2.5 merge. The display time is PresentMon's estimate, not a camera or photodetector reading. GPU figures cover the whole card.</p>
 <p>To run the same comparison yourself, open Settings → <strong>Compare with original</strong>. The steps are in <a href="docs.html#compare">Docs: Compare with original</a>.</p>
 </div>
 </div>
@@ -68,7 +68,7 @@
 <h2 id="what">What it is</h2>
 <div class="grid g2">
 <div><p>Veyra (by <a href="https://x.com/likely2002">Likely7</a>) turns local video, capture cards and game streaming into one real-time GPU enhancement pipeline for Windows. This fork keeps only the part one setup uses and optimizes it for delay first, then performance headroom.</p>
-<p>It is based on upstream <strong>Veyra 2.2.4</strong> (merged in <a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/22">#22</a>) with 148 fork commits on top since 2026-12-04. The UI is English-only (<a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/31">#31</a>).</p></div>
+<p>It is based on upstream <strong>Veyra 2.2.5</strong> (merged in <a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/77">#77</a>), with the latency stack through <a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/49">#49</a>–<a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/57">#57</a> already in <code>main</code>. The UI is English-only (<a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/31">#31</a>).</p></div>
 <div class="card"><h3>Target setup</h3><ul class="small" style="margin:0;padding-left:1.1em">
 <li>Source: PlayStation 5, 1080p60, into a Razer Ripsaw (2016). Audio stays on the PS5.</li>
 <li>PC: Windows 10, Intel Core i9-9900K, 32 GB DDR4-2400, NVIDIA GeForce RTX 4060 Ti 8 GB.</li>
@@ -78,9 +78,9 @@
 <section aria-labelledby="feat"><div class="wrap"><h2 id="feat">Key features</h2><div class="grid g3"><div class="card"><h3>Capture-card first</h3><p class="muted">DirectShow capture-card and screen capture are the sources this build opens. The target is a PlayStation 5 at 1080p60 through a Razer Ripsaw (2016).</p></div><div class="card"><h3>NVIDIA VFG frame generation</h3><p class="muted">Kept and tuned: the VFG worker runs on MMCSS <em>Playback</em> (<a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/40">#40</a>), the next capture read overlaps VFG GPU work (<a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/42">#42</a>), and the real-frame wait after a generated frame is capped at the monitor period (<a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/39">#39</a>).</p></div><div class="card"><h3>RTX Video Super Resolution</h3><p class="muted">Standard tiers 1–4 are kept (<a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/34">#34</a>). The SDR VSR round trip before VFG is skipped when the output is already RGBA8 (<a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/23">#23</a>).</p></div><div class="card"><h3>Lower capture-to-present delay</h3><p class="muted">Smaller capture buffer floors (<a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/8">#8</a>), no pacing hold unless VSync is explicit (<a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/14">#14</a>), present before the CPU fence wait (<a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/16">#16</a>), fewer live-path copies (<a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/18">#18</a>, <a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/19">#19</a>).</p></div><div class="card"><h3>Slimmer app</h3><p class="muted">Audio, recording, export, virtual camera, subtitles/OCR/ASR, streaming sources, extra model backends and file playback were removed: 81,196 lines deleted across the removal PRs.</p></div><div class="card"><h3>Measure it yourself</h3><p class="muted">Settings → <strong>Compare with original</strong> runs the original Veyra and this build on the same picture and shows the difference (<a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/46">#46</a>). A live performance panel sits in Settings (<a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/13">#13</a>).</p></div></div></div></section>
 <section aria-labelledby="nums"><div class="wrap"><h2 id="nums">At a glance</h2>
 <div class="grid g4">
-<div class="card stat"><b>43</b><span>merged pull requests</span></div>
-<div class="card stat"><b>148</b><span>fork commits on top of upstream</span></div>
-<div class="card stat"><b>−142,773</b><span>lines vs upstream 2.2.4 (+39,162)</span></div>
+<div class="card stat"><b>71</b><span>merged pull requests</span></div>
+<div class="card stat"><b>216</b><span>commits on top of upstream 2.2.5</span></div>
+<div class="card stat"><b>−221,207</b><span>lines vs upstream 2.2.5 (+81,342)</span></div>
 <div class="card stat"><b data-live="stars">1</b><span>GitHub stars <span class="live">build-time value</span></span></div>
 </div><p class="small muted">More in <a href="stats.html">Stats</a>.</p></div></section>
 <section aria-labelledby="get"><div class="wrap"><h2 id="get">Get it</h2>
@@ -92,7 +92,7 @@
 </main>
 <footer><div class="wrap">
 <div>CodyKoInABox's Veyra, a single-user fork of <a href="https://github.com/Likely7/Veyra-NRVideo">Veyra</a> by Likely7. GPL-3.0. Not an official Veyra release.</div>
-<div>Site content generated from <a href="https://github.com/CodyKoInABox/Veyra-CodyKoInABox/commit/c120017cdf21a865ee8c24800a5124750c4cdb5b"><code>c120017c</code></a> (2026-12-06).</div>
+<div>Site content refreshed 2026-12-17 for <code>main</code> (upstream Veyra 2.2.5).</div>
 </div></footer>
 <script src="site/site.js" defer></script>
 </body>
