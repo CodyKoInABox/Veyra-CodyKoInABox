@@ -23,9 +23,9 @@ This fork is tailored to my specific hardware, may not work well in other setups
 
 ## Measured against original Veyra
 
-On the documented PC, a PlayStation 5 playing GTA 6 through a Razer Ripsaw (2016) at 1080p60, this fork was measured against original Veyra 2.2.4 with the same preset. Values are medians (p50) from one 60-second run each on 6–7 December 2026, using Settings → **Compare with original** (PresentMon and nvidia-smi).
+On the documented PC, a PlayStation 5 playing GTA 6 through a Razer Ripsaw (2016) at 1080p60, this fork was measured against **official Veyra 2.2.4** with the same preset. Values are medians (p50) from one 60-second run each on 6–7 December 2026, using Settings → **Compare with original** (PresentMon and nvidia-smi). The fork base is now upstream **2.2.5**; these numbers have **not** been re-measured against official 2.2.5 yet.
 
-| Metric | Original 2.2.4 | This fork | Change |
+| Metric | Official 2.2.4 | This fork | Change |
 | --- | ---: | ---: | --- |
 | Frame interval | 16.80 ms | 16.80 ms | Same 60 fps (worst frame 33.1 vs 18.6 ms) |
 | Present to displayed (PresentMon estimate) | 3.04 ms | 0.42 ms | About 7× lower (p95 5.25 vs 0.51 ms) |
@@ -59,7 +59,7 @@ Relative to original Veyra 2.2.5, `main` keeps a narrower live-capture path and 
 
 **Compare and measure.** Settings includes **Compare with original**. A measurement harness can also compare this build with an official install from the command line.
 
-Those changes landed in merged pull requests [#8](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/8)–[#24](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/24), [#26](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/26), [#27](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/27), [#29](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/29)–[#32](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/32), [#34](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/34)–[#43](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/43), and [#45](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/45)–[#47](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/47) (there is no #25 or #28). Further capture-path and Release codegen work is in an open stack, [#49](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/49)–[#55](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/55), and is not in `main` until those pull requests merge.
+Those changes landed in merged pull requests [#8](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/8)–[#24](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/24), [#26](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/26), [#27](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/27), [#29](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/29)–[#32](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/32), [#34](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/34)–[#43](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/43), [#45](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/45)–[#47](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/47), and the capture-path / Release codegen stack [#49](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/49)–[#57](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/57) (there is no #25 or #28). Upstream **Veyra 2.2.5** was merged in [#77](https://github.com/CodyKoInABox/Veyra-CodyKoInABox/pull/77).
 
 ## Requirements
 
