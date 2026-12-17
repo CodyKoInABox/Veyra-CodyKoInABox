@@ -15,6 +15,8 @@ namespace veyra::engine {
 // faster than the display is not stalled inside Present; replacement, not the
 // latency cap, is what drops the unshown frames. Waiting on the object in
 // Automatic would throttle submissions to the refresh (latency-min B3).
+// Tearing + UltraLow may use 2: still above the Present-stall floor of 1, but
+// one queued frame less than the Automatic / Smooth / non-UltraLow tearing cap.
 struct SwapchainPresent {
     unsigned syncInterval = 0;
     bool allowTearing = false;
@@ -22,14 +24,18 @@ struct SwapchainPresent {
     bool waitForLatencyObject = false;
 };
 
-constexpr unsigned dxgiMaximumFrameLatency(bool waitForLatencyObject) {
-    return waitForLatencyObject ? 1u : 3u;
+constexpr unsigned dxgiMaximumFrameLatency(bool waitForLatencyObject, bool allowTearing = false,
+                                           bool ultraLow = false) {
+    if (waitForLatencyObject) return 1u;
+    if (allowTearing && ultraLow) return 2u;
+    return 3u;
 }
 
-constexpr SwapchainPresent swapchainPresent(bool vsync, bool tearingRequested, bool tearingSupported) {
+constexpr SwapchainPresent swapchainPresent(bool vsync, bool tearingRequested, bool tearingSupported,
+                                            bool ultraLow = false) {
     const bool wait = vsync;
     const bool tearing = tearingRequested && !vsync && tearingSupported;
-    return SwapchainPresent{vsync ? 1u : 0u, tearing, dxgiMaximumFrameLatency(wait), wait};
+    return SwapchainPresent{vsync ? 1u : 0u, tearing, dxgiMaximumFrameLatency(wait, tearing, ultraLow), wait};
 }
 
 // Ready-driven capture (a capture card or the screen, no frame generation)
@@ -108,6 +114,14 @@ static_assert(swapchainPresent(true, false, true).maximumFrameLatency == 1);
 static_assert(swapchainPresent(true, false, true).waitForLatencyObject);
 static_assert(swapchainPresent(false, true, true).allowTearing);
 static_assert(swapchainPresent(false, true, true).syncInterval == 0);
+static_assert(swapchainPresent(false, true, true).maximumFrameLatency == 3);
+static_assert(swapchainPresent(false, true, true, true).maximumFrameLatency == 2);
+static_assert(swapchainPresent(false, true, true, false).maximumFrameLatency == 3);
+static_assert(swapchainPresent(false, false, true, true).maximumFrameLatency == 3);
+static_assert(swapchainPresent(true, false, true, true).maximumFrameLatency == 1);
+static_assert(dxgiMaximumFrameLatency(false, true, true) == 2);
+static_assert(dxgiMaximumFrameLatency(false, true, false) == 3);
+static_assert(dxgiMaximumFrameLatency(false, false, true) == 3);
 static_assert(!swapchainPresent(false, true, false).allowTearing);
 static_assert(!deferMailboxWhilePresentQueued(false, false, 1));
 static_assert(!deferMailboxWhilePresentQueued(true, true, 1));

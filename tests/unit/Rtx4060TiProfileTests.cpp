@@ -105,7 +105,7 @@ int main() {
               present.customFps == 200 && !present.variableRefresh && !present.enabled &&
               present.latencyProfile == LatencyProfile::UltraLow,
           "fresh presentation is tearing, uncapped, ultra-low, at a 200 fps custom number");
-    check(rtx4060TiTearingPresentContract(), "tearing present is sync 0, tearing allowed, latency 3, no wait");
+    check(rtx4060TiTearingPresentContract(), "tearing + UltraLow present is sync 0, tearing allowed, latency 2, no wait");
     check(!liveCapturePaceHolds(present.display, false), "tearing does not hold a finished capture frame");
     check(LiveContentLagReserve::cap(166667, LiveContentLagReserve::kUltraLow) <
               LiveContentLagReserve::cap(166667, LiveContentLagReserve::kBalanced),

@@ -1635,6 +1635,7 @@ PresentationSettings VideoPresenter::configurePresentation(gfx::D3D12DeviceConte
     // under Automatic sync: tearing is only enabled when the user explicitly selects Tearing
     // (the previous `!vrrSync_` fallback had inverted logic and enabled tearing on fixed-refresh monitors).
     const bool vsync=presentationVsync(requested),tearing=presentationTearing(requested);
+    const bool ultraLow=requested.latencyProfile==LatencyProfile::UltraLow;
     providerOwnedPresentation_=xessActive();
     // The interface translates this line piece by piece at " · " and "; "
     // (UiLanguage), so every piece is its own catalog entry without separators.
@@ -1646,7 +1647,7 @@ PresentationSettings VideoPresenter::configurePresentation(gfx::D3D12DeviceConte
     const std::wstring syncMode=vrrSync_?L"Display sync: auto + variable refresh":requested.display==DisplaySync::Automatic?L"Display sync: auto":vsync?L"Display sync: VSync":L"Display sync: allow tearing";
     const std::wstring syncDetail=!vrrSync_&&requested.display==DisplaySync::Automatic
         ?L"no tearing and no VSync wait (lowest latency)":L"";
-    if(!reflexDisabled){effective.enabled=false;effective.nvidiaLowLatency=NvidiaLowLatency::Off;sink_.configurePacing(false,vsync,tearing);status=join({L"Could not disable NVIDIA Low Latency; close the video and retry",syncMode,syncDetail});return effective;}
+    if(!reflexDisabled){effective.enabled=false;effective.nvidiaLowLatency=NvidiaLowLatency::Off;sink_.configurePacing(false,vsync,tearing,ultraLow);status=join({L"Could not disable NVIDIA Low Latency; close the video and retry",syncMode,syncDetail});return effective;}
     if(xessActive()){
         // The provider owns Present for its generated frames, so neither the
         // latency waiter nor an output cap can reach them. Only the DXGI VSync
@@ -1654,7 +1655,7 @@ PresentationSettings VideoPresenter::configurePresentation(gfx::D3D12DeviceConte
         effective.enabled=false;
         effective.nvidiaLowLatency=NvidiaLowLatency::Off;
         providerOwnedPresentation_=true;
-        sink_.configurePacing(false,vsync,tearing);
+        sink_.configurePacing(false,vsync,tearing,ultraLow);
         status=join({L"XeSS owns scheduling: NVIDIA Low Latency and output cap are inactive; selections retained",syncMode,syncDetail});
         return effective;
     }
@@ -1669,9 +1670,11 @@ PresentationSettings VideoPresenter::configurePresentation(gfx::D3D12DeviceConte
     // 1.4.4's latency" on a 60 Hz panel, 2026-10-01). Automatic replaces an
     // unshown frame and Tearing never waits: acquiring the latency object
     // there would throttle presents to the refresh, the wait they avoid.
-    const auto presentContract=swapchainPresent(vsync,tearing,sink_.tearingSupported());
-    const bool paced=presentContract.waitForLatencyObject&&sink_.configurePacing(true,vsync,tearing);
-    const bool restored=paced||sink_.configurePacing(false,vsync,tearing);
+    // Tearing + UltraLow lowers maximumFrameLatency to 2 (never 1: that stalls
+    // Present once one frame is queued).
+    const auto presentContract=swapchainPresent(vsync,tearing,sink_.tearingSupported(),ultraLow);
+    const bool paced=presentContract.waitForLatencyObject&&sink_.configurePacing(true,vsync,tearing,ultraLow);
+    const bool restored=paced||sink_.configurePacing(false,vsync,tearing,ultraLow);
     const std::wstring queue=paced?(vrrSync_?L"Variable refresh: only 1 frame queued above the display maximum":L"VSync: 1-frame display queue, waits for refresh before reading a frame"):vsync?L"VSync: display queue control unavailable":restored?L"":L"Display queue could not be restored";
     std::wstring cap;
     if(followDisplay)cap=std::format(L"Output cap: follow the display {:.0f} Hz",requested.customFps);

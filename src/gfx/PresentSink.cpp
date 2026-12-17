@@ -1260,20 +1260,23 @@ PresentSink::DisplayLatencySummary PresentSink::takeDisplayLatency(){
     return summary;
 }
 
-bool PresentSink::configurePacing(bool enabled,bool vsync,bool tearing){
+bool PresentSink::configurePacing(bool enabled,bool vsync,bool tearing,bool ultraLow){
     verifyRecoveredSignal_=false;
-    if(desc_.vsync!=vsync||desc_.tearing!=tearing)presentContractDirty_=true;
+    if(desc_.vsync!=vsync||desc_.tearing!=tearing||ultraLowLatency_!=ultraLow)presentContractDirty_=true;
+    ultraLowLatency_=ultraLow;
     // XeSS owns pacing, but its proxy accepts DXGI VSync independently.
     // Do not install another latency waiter on the provider swap chain.
     if(xess_){pacing_=false;capacityAcquired_=false;desc_.vsync=xess_&&vsync;desc_.tearing=tearing;log::info("pacing",std::format("provider={} applicationWait=0 vsync={} tearing={}","XeSS",desc_.vsync,desc_.tearing));return !enabled;}
-    const unsigned latency=engine::dxgiMaximumFrameLatency(enabled);
+    const bool allowTearing=tearing&&!vsync&&tearingSupported_;
+    const unsigned latency=engine::dxgiMaximumFrameLatency(enabled,allowTearing,ultraLow);
     const HRESULT hr=latencyHandle_?swapChain_->SetMaximumFrameLatency(latency):enabled?E_NOTIMPL:S_OK;
     pacing_=enabled&&SUCCEEDED(hr);desc_.vsync=vsync;desc_.tearing=tearing;capacityAcquired_=false;
     unsigned stale=0;
     if(pacing_){
         // Re-arm. The latency object keeps the counts released while nobody
-        // waited (latency 3 outside VSync), and one wait per present only holds
-        // whatever queue depth existed at the switch. Probe 2026-10-14
+        // waited (latency 3 outside VSync; tearing+UltraLow uses 2), and one
+        // wait per present only holds whatever queue depth existed at the
+        // switch. Probe 2026-10-14
         // (tmp/claude-latency-min-20261013/dxgi_semaphore_probe.cpp, 320 Hz):
         // after 600 unwaited Automatic presents the waits never blocked and
         // 7 presents stayed queued; with the stale counts dropped the depth
@@ -1310,7 +1313,7 @@ bool PresentSink::configurePacing(bool enabled,bool vsync,bool tearing){
             scanoutMonitor_->start(swapChain_.Get());
         }
     }
-    log::info("pacing",std::format("DXGI enabled={} maximumLatency={} vsync={} tearing={} hr=0x{:X} staleLatencyCounts={}",enabled,enabled?1:3,vsync,tearing,unsigned(hr),stale));
+    log::info("pacing",std::format("DXGI enabled={} maximumLatency={} vsync={} tearing={} ultraLow={} hr=0x{:X} staleLatencyCounts={}",enabled,latency,vsync,tearing,ultraLow,unsigned(hr),stale));
     return SUCCEEDED(hr);
 }
 bool PresentSink::waitPresentationReady(unsigned ms){
@@ -1319,7 +1322,7 @@ bool PresentSink::waitPresentationReady(unsigned ms){
     if(!handle){if(ms)Sleep(ms);return false;} // injected timeout
     const auto result=WaitForSingleObject(handle,ms);
     if(result==WAIT_OBJECT_0)markPresentationReady();
-    if(result==WAIT_FAILED){log::warn("pacing",std::format("DXGI capacity wait failed error={}",GetLastError()));configurePacing(false,desc_.vsync,desc_.tearing);return true;}
+    if(result==WAIT_FAILED){log::warn("pacing",std::format("DXGI capacity wait failed error={}",GetLastError()));configurePacing(false,desc_.vsync,desc_.tearing,ultraLowLatency_);return true;}
     return capacityAcquired_;
 }
 
