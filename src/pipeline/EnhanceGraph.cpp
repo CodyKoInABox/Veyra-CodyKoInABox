@@ -9,7 +9,11 @@
 // views are created last. Per-frame execution uses the shared command slot
 // ring (NR evaluates on a fresh list - snippet constraint).
 #include "veyra/pipeline/EnhanceGraph.h"
+#include "veyra/pipeline/GeneratedFramePool.h"
 #include "veyra/pipeline/FlowAdaptPolicy.h"
+
+static_assert(veyra::pipeline::kGeneratedPoolSlots == 2u * (veyra::pipeline::FrameBatch::Capacity - 1u),
+    "GeneratedFramePool.h ceiling must track FrameBatch::Capacity");
 #include "veyra/pipeline/NvofInputRole.h"
 #include "veyra/diagnostics/DiagnosticTrace.h"
 #include "veyra/diagnostics/FrameTrace.h"
@@ -1059,7 +1063,8 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc, const std::atomic<bo
     const uint32_t dmlVfgQuality=(desc_.frameGenerationBackend==engine::FrameGenerationBackend::Vfg&&desc_.vfgQuality==1u)?1u:2u;
     const uint32_t dmlVfgFlowRes=(dmlVfgQuality==1u)?desc_.vfgFlowResolution:desc_.vfgHighFlowResolution;
     const uint64_t amdVfgBytes=vfgDml&&!desc_.ngxCoreOnly?VfgAmdDmlBackend::estimatedVramBytes(workW_,workH_,dmlVfgFlowRes,dmlVfgQuality):0;
-    const unsigned generatedTextures=fgEnabled_?(fsrEnabled()?2u:(vfg||vfgDml)?2u*(desc_.fgMultiplier-1u):10u):0;
+    // Matches createResources: FG off commits no generated-pool textures; enabling FG rebuilds.
+    const unsigned generatedTextures=generatedPoolSlotsUsed(fgEnabled_,desc_.frameGenerationBackend,desc_.fgMultiplier);
     // Constant depth / zero motion for the temporal SR passes: the source extent
     // for a single FSR pass, the largest DLSS SR / FSR input or motion extent of
     // a double SR (a first DLSS pass takes motion at its result, a second DLSS
@@ -1276,18 +1281,23 @@ bool EnhanceGraph::initialize(const EnhanceGraphDesc& desc, const std::atomic<bo
 
 bool EnhanceGraph::createResources()
 {
-    fgDisableInit_=makeUploadBuffer(context_.device(),4);
-    if(!fgDisableInit_)return false;
-    void* initial=nullptr;if(FAILED(fgDisableInit_->Map(0,nullptr,&initial)))return false;
-    *static_cast<uint32_t*>(initial)=1;fgDisableInit_->Unmap(0,nullptr);
-    for(unsigned i=0;i<kGeneratedPoolSlots;++i){
-        D3D12_RESOURCE_DESC bd{};bd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;bd.Width=4;bd.Height=1;bd.DepthOrArraySize=1;bd.MipLevels=1;bd.SampleDesc.Count=1;bd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;bd.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-        D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_DEFAULT;
-        HRESULT hr=context_.device()->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&fgDisable_[i]));
-        if(FAILED(hr)){veyra::log::error("fg-status",std::format("allocate UAV hr=0x{:X}",unsigned(hr)));return false;}
-        hp.Type=D3D12_HEAP_TYPE_READBACK;bd.Flags=D3D12_RESOURCE_FLAG_NONE;
-        hr=context_.device()->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&fgDisableReadback_[i]));
-        if(FAILED(hr)){veyra::log::error("fg-status",std::format("allocate readback hr=0x{:X}",unsigned(hr)));return false;}
+    const unsigned generatedSlots=generatedPoolSlotsUsed(fgEnabled_,desc_.frameGenerationBackend,desc_.fgMultiplier);
+    if(generatedSlots){
+        fgDisableInit_=makeUploadBuffer(context_.device(),4);
+        if(!fgDisableInit_)return false;
+        void* initial=nullptr;if(FAILED(fgDisableInit_->Map(0,nullptr,&initial)))return false;
+        *static_cast<uint32_t*>(initial)=1;fgDisableInit_->Unmap(0,nullptr);
+        // Parity UAVs (0/1) plus one readback per used generated slot. Unused ceiling
+        // slots stay empty so FG-off and low-multiplier graphs do not pay for 14.
+        for(unsigned i=0;i<generatedSlots;++i){
+            D3D12_RESOURCE_DESC bd{};bd.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER;bd.Width=4;bd.Height=1;bd.DepthOrArraySize=1;bd.MipLevels=1;bd.SampleDesc.Count=1;bd.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;bd.Flags=D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            D3D12_HEAP_PROPERTIES hp{};hp.Type=D3D12_HEAP_TYPE_DEFAULT;
+            HRESULT hr=context_.device()->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_COMMON,nullptr,IID_PPV_ARGS(&fgDisable_[i]));
+            if(FAILED(hr)){veyra::log::error("fg-status",std::format("allocate UAV hr=0x{:X}",unsigned(hr)));return false;}
+            hp.Type=D3D12_HEAP_TYPE_READBACK;bd.Flags=D3D12_RESOURCE_FLAG_NONE;
+            hr=context_.device()->CreateCommittedResource(&hp,D3D12_HEAP_FLAG_NONE,&bd,D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(&fgDisableReadback_[i]));
+            if(FAILED(hr)){veyra::log::error("fg-status",std::format("allocate readback hr=0x{:X}",unsigned(hr)));return false;}
+        }
     }
     // NV12 CPU upload keeps UPLOAD-heap BUFFERS (upload-heap textures are
     // size-limited) with persistent mapping, but the GPU ingestion is now a
@@ -1500,17 +1510,17 @@ bool EnhanceGraph::createResources()
     confTex_ = makeTexture(context_.device(), flowW, flowH, DXGI_FORMAT_R8_UNORM, true);
     flowTex_ = makeTexture(context_.device(), flowW, flowH, DXGI_FORMAT_R16G16_FLOAT, true);
     depthTex_ = makeTexture(context_.device(), needDepthTex?workW_:1u, needDepthTex?workH_:1u, DXGI_FORMAT_R32_FLOAT, false);
-    // Valid placeholder descriptors keep disabled FG inexpensive. Enabling it
-    // is a graph rebuild, so no in-flight descriptor is resized in place.
-    for(size_t i=0;i<kGeneratedPoolSlots;++i){
-        // DLSS compatibility binds ten full-sized resources even at 2X.
-        // VFG/RIFE own only the selected multiplier's outputs; FSR/AMF FRC own one pair.
-        const unsigned usedCount=(fsrEnabled()||desc_.frameGenerationBackend==engine::FrameGenerationBackend::AmdFrc)?2u:
-            (desc_.frameGenerationBackend==engine::FrameGenerationBackend::Vfg||desc_.frameGenerationBackend==engine::FrameGenerationBackend::AmdVfg||desc_.frameGenerationBackend==engine::FrameGenerationBackend::Rife)?2u*(desc_.fgMultiplier-1u):10u;
-        const bool used=fgEnabled_&&i<usedCount;
-        genFrame_[i]=makeTexture(context_.device(),used?workW_:1,used?workH_:1,outputFormat(),true);
+    // FG off commits no generated-pool textures (null SRVs stay valid). Enabling
+    // FG is a graph rebuild, so the pool is grown there rather than resized in place.
+    // DLSS compatibility still binds ten full-sized resources even at 2X; VFG/RIFE
+    // own only the selected multiplier's outputs; FSR/AMF FRC own one pair.
+    for(unsigned i=0;i<generatedSlots;++i){
+        genFrame_[i]=makeTexture(context_.device(),workW_,workH_,outputFormat(),true);
         if(!genFrame_[i])return false;
     }
+    for(unsigned i=generatedSlots;i<kGeneratedPoolSlots;++i)genFrame_[i].Reset();
+    veyra::log::info("frame-pool",std::format("generated slots allocated={}/{} fg={}",
+        generatedSlots,kGeneratedPoolSlots,fgEnabled_?1:0));
     nrZeroMotion_ = makeTexture(context_.device(), needZeroMotionTex?workW_:1u, needZeroMotionTex?workH_:1u, DXGI_FORMAT_R16G16_FLOAT, false);
     nrZeroDepth_ = makeTexture(context_.device(), needZeroDepthTex?workW_:1u, needZeroDepthTex?workH_:1u, DXGI_FORMAT_R32_FLOAT, false);
     nvofRawTex_ = makeTexture(context_.device(), gridW, gridH, DXGI_FORMAT_R16G16_SINT, false);
@@ -1529,11 +1539,14 @@ bool EnhanceGraph::createResources()
         !upDepth_ || !upZeroDepth_ || !upZeroMotion_ ||
         !lumaTex_ || !chromaTex_ || !srcRgba_ || !workRgba_ ||
         !videoFrame_[0] || !videoFrame_[1] ||
-        !flowTex_ || !depthTex_ || !genFrame_[0] || !genFrame_[1] ||
+        !flowTex_ || !depthTex_ ||
         !nrZeroMotion_ || !nrZeroDepth_ || !nvofRawTex_ || !nvofCostTex_ ||
         !nvofInA_ || !nvofInB_ || !confTex_) {
         veyra::log::error("graph", "resource allocation failed");
         return false;
+    }
+    for(unsigned i=0;i<generatedSlots;++i){
+        if(!genFrame_[i]){veyra::log::error("graph","generated frame pool allocation failed");return false;}
     }
 
     // Each NR layer must have allocated its own texture set; a partial
@@ -2312,7 +2325,8 @@ bool EnhanceGraph::initHudProtect() {
     auto pass=std::make_unique<HudProtect>();
     if(!pass->initialize(context_.device(),outputFormat(),workW_,workH_,
                          hdr10Output()?2u:desc_.hdrOutput?1u:0u,regions,desc_.fgUsesFlow(),
-                         fgEnabled_&&!presentSinkFg()?kGeneratedPoolSlots:0)){
+                         fgEnabled_&&!presentSinkFg()
+                             ?generatedPoolSlotsUsed(fgEnabled_,desc_.frameGenerationBackend,desc_.fgMultiplier):0)){
         log::error("hud-protect","could not allocate HUD protection passes");
         return false;
     }
@@ -2363,7 +2377,8 @@ bool EnhanceGraph::initBorderGuard() {
     auto pass = std::make_unique<BorderGuard>();
     if (!pass->initialize(context_.device(), outputFormat(), workW_, workH_, nvofW_, nvofH_,
                           hdr10Output() ? 2u : desc_.hdrOutput ? 1u : 0u,
-                          kGeneratedPoolSlots, backendName, desc_.borderGuardOwnHalfFlow, cutMode,
+                          generatedPoolSlotsUsed(fgEnabled_, desc_.frameGenerationBackend, desc_.fgMultiplier),
+                          backendName, desc_.borderGuardOwnHalfFlow, cutMode,
                           useOwnFast)) {
         veyra::log::warn("fg-border", "could not allocate border guard passes; frame generation runs without it");
         return true;
@@ -2402,7 +2417,8 @@ bool EnhanceGraph::initFgAntiFlicker() {
     auto pass = std::make_unique<FgAntiFlicker>();
     if (!pass->initialize(context_.device(), outputFormat(), workW_, workH_,
                           hdr10Output() ? 2u : desc_.hdrOutput ? 1u : 0u,
-                          kGeneratedPoolSlots, backendName)) {
+                          generatedPoolSlotsUsed(fgEnabled_, desc_.frameGenerationBackend, desc_.fgMultiplier),
+                          backendName)) {
         veyra::log::warn("fg-antiflicker", "could not allocate anti-flicker passes; frame generation runs without it");
         return true;
     }
@@ -3535,10 +3551,12 @@ bool EnhanceGraph::createViews()
     if(hudLock_||hudProtect_){
         ID3D12Resource* const real[2]={videoFrame_[0].Get(),videoFrame_[1].Get()};
         std::array<ID3D12Resource*,kGeneratedPoolSlots> generated{};
-        for(size_t i=0;i<kGeneratedPoolSlots;++i)generated[i]=genFrame_[i].Get();
+        const unsigned generatedSlots=generatedPoolSlotsUsed(fgEnabled_,desc_.frameGenerationBackend,desc_.fgMultiplier);
+        for(unsigned i=0;i<generatedSlots;++i)generated[i]=genFrame_[i].Get();
         ID3D12Resource* const detection[2]={hudDetectionSource_[0]?hudDetectionSource_[0].Get():real[0],
                                              hudDetectionSource_[1]?hudDetectionSource_[1].Get():real[1]};
-        if(hudLock_)hudLock_->createViews(context_.device(),stager_,real,generated.data(),fgEnabled_&&!presentSinkFg()?unsigned(generated.size()):0u,desc_.hudAllEffects?detection:real);
+        if(hudLock_)hudLock_->createViews(context_.device(),stager_,real,generated.data(),
+            fgEnabled_&&!presentSinkFg()?generatedSlots:0u,desc_.hudAllEffects?detection:real);
         if(hudProtect_)hudProtect_->createViews(context_.device(),stager_,real,generated.data(),
             effectiveFgUsesFlow()?(amdPlaneMotionActive()?amdPyr_->motion():flowRefine_?fgBaseFlow_.Get():hasBaseFlow_?baseFlow_.Get():nullptr):nullptr,
             desc_.hudAllEffects?detection:real);
@@ -3998,7 +4016,8 @@ bool EnhanceGraph::createViews()
         }
     }
     if(exclusionPass_.heap){
-        const unsigned outputs=desc_.writesProtectedOutput()&&fgEnabled_&&!presentSinkFg()?kOutputPoolSlots:2;
+        const unsigned generatedSlots=generatedPoolSlotsUsed(fgEnabled_,desc_.frameGenerationBackend,desc_.fgMultiplier);
+        const unsigned outputs=desc_.writesProtectedOutput()&&fgEnabled_&&!presentSinkFg()?2u+generatedSlots:2u;
         for(unsigned output=0;output<outputs;++output){
             const bool isGenerated=output>=2;
             auto* enhanced=isGenerated?genFrame_[output-2].Get():videoFrame_[output].Get();

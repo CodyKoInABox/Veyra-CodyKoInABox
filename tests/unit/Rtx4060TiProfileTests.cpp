@@ -128,13 +128,16 @@ int main() {
     hz200.nominalPeriod100ns = hz200.period100ns;
     check(!DisplayLockedPacing::eligible(hz200), "a 200 Hz period is below the lock floor");
 
+    // Former FG-off path paid 14×1x1 genFrame + 14×4B fgDisable (=112 B). Those
+    // slots are no longer committed when FG is disabled.
+    constexpr uint64_t kDroppedFgOffPoolBytes = 112;
     constexpr auto off = estimateRtx4060TiOffPath(1920, 1080, 1920, 1080, true);
-    check(off.graphBytes == 159278512, "off-path graph texture bytes");
+    check(off.graphBytes == 159278512 - kDroppedFgOffPoolBytes, "off-path graph texture bytes");
     check(off.uploadBytes == 39813120, "off-path upload bytes");
     check(off.swapchainBytes == 24883200, "1080p swapchain bytes");
-    check(off.dedicatedBytes() == 184161712, "off-path dedicated bytes");
+    check(off.dedicatedBytes() == 184161712 - kDroppedFgOffPoolBytes, "off-path dedicated bytes");
     check(off.dedicatedBytes() < kEightGibibytes, "off path fits in 8 GiB");
-    check(kEightGibibytes - off.dedicatedBytes() == 8405772880ull, "off-path headroom against 8 GiB");
+    check(kEightGibibytes - off.dedicatedBytes() == 8405772880ull + kDroppedFgOffPoolBytes, "off-path headroom against 8 GiB");
 
     constexpr auto window4k = estimateRtx4060TiOffPath(1920, 1080, 3840, 2160, true);
     check(window4k.graphBytes == off.graphBytes, "a 4K window does not grow the off-path graph");
@@ -142,21 +145,21 @@ int main() {
     check(window4k.dedicatedBytes() < kEightGibibytes, "off path plus a 4K swapchain fits");
 
     constexpr auto optIn4k = estimateRtx4060TiOptIn1080To4k(3840, 2160);
-    check(optIn4k.graphBytes == 731592112, "4K opt-in graph texture bytes");
+    check(optIn4k.graphBytes == 731592112 - kDroppedFgOffPoolBytes, "4K opt-in graph texture bytes");
     check(optIn4k.uploadBytes == 114462720, "4K opt-in upload bytes");
-    check(optIn4k.dedicatedBytes() == 831124912, "4K opt-in dedicated bytes at a 4K window");
+    check(optIn4k.dedicatedBytes() == 831124912 - kDroppedFgOffPoolBytes, "4K opt-in dedicated bytes at a 4K window");
     check(optIn4k.dedicatedBytes() < kEightGibibytes, "4K opt-in textures fit in 8 GiB");
     check(optIn4k.graphBytes > off.graphBytes, "turning NR and SR on grows the graph");
 
     constexpr auto window1440 = estimateRtx4060TiOffPath(1920, 1080, 2560, 1440, true);
     check(window1440.graphBytes == off.graphBytes, "a 1440p window does not grow the off-path graph");
     check(window1440.swapchainBytes == 44236800, "1440p swapchain bytes");
-    check(window1440.dedicatedBytes() == 203515312, "off-path dedicated bytes at a 1440p window");
+    check(window1440.dedicatedBytes() == 203515312 - kDroppedFgOffPoolBytes, "off-path dedicated bytes at a 1440p window");
 
     constexpr auto optIn = estimateRtx4060TiOptIn1080To1440(2560, 1440);
-    check(optIn.graphBytes == 418248112, "1440p opt-in graph texture bytes");
+    check(optIn.graphBytes == 418248112 - kDroppedFgOffPoolBytes, "1440p opt-in graph texture bytes");
     check(optIn.uploadBytes == 59166720, "1440p opt-in upload bytes");
-    check(optIn.dedicatedBytes() == 462484912, "1440p opt-in dedicated bytes at a 1440p window");
+    check(optIn.dedicatedBytes() == 462484912 - kDroppedFgOffPoolBytes, "1440p opt-in dedicated bytes at a 1440p window");
     check(optIn.graphBytes < optIn4k.graphBytes, "1440p SR allocates fewer graph bytes than 4K SR");
     check(optIn.dedicatedBytes() < kEightGibibytes, "1440p opt-in textures fit in 8 GiB");
 

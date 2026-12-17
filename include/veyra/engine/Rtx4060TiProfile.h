@@ -191,10 +191,10 @@ struct Rtx4060TiTextureEstimate {
 
 inline constexpr uint64_t align256(uint64_t bytes) { return (bytes + 255u) & ~uint64_t(255); }
 
-// FrameBatch::Capacity is 8, so the generated pool is 2*(8-1) = 14. Disabled
-// FG still allocates each slot at 1x1 (EnhanceGraph::createResources).
-inline constexpr uint32_t kProfileGeneratedSlots = 14;
-
+// FrameBatch::Capacity is 8, so the generated-pool ceiling is 2*(8-1) = 14.
+// FG-off createResources commits none of those slots (GeneratedFramePool.h),
+// so this estimate no longer includes 1x1 genFrame placeholders or fgDisable
+// status buffers.
 inline constexpr Rtx4060TiTextureEstimate estimateRtx4060TiOffPath(
     uint32_t sourceWidth, uint32_t sourceHeight, uint32_t presentWidth, uint32_t presentHeight, bool yuy2) {
     const uint64_t w = sourceWidth, h = sourceHeight, px = w * h;
@@ -210,18 +210,16 @@ inline constexpr Rtx4060TiTextureEstimate estimateRtx4060TiOffPath(
     const uint64_t confidence = px * 1;
     const uint64_t flowField = px * 4;
     const uint64_t depth = px * 4;
-    const uint64_t placeholders = uint64_t(kProfileGeneratedSlots) * 4;
     const uint64_t zeroMotion = px * 4;
     const uint64_t zeroDepth = px * 4;
     const uint64_t rawW = (w + 3) / 4, rawH = (h + 3) / 4;
     const uint64_t nvofRaw = rawW * rawH * 4;
     const uint64_t nvofCost = rawW * rawH;
     const uint64_t nvofInputs = px * 4 * 2;
-    const uint64_t fgStatus = uint64_t(kProfileGeneratedSlots) * 4;
     Rtx4060TiTextureEstimate e;
     e.graphBytes = luma + chroma + packed + srcRgba + sourceReferences + residual + nrFlow + baseFlow +
-        videoFrames + confidence + flowField + depth + placeholders + zeroMotion + zeroDepth +
-        nvofRaw + nvofCost + nvofInputs + fgStatus;
+        videoFrames + confidence + flowField + depth + zeroMotion + zeroDepth +
+        nvofRaw + nvofCost + nvofInputs;
     const uint64_t lumaPitch = align256(w * 1);
     const uint64_t nv12 = (lumaPitch * h + lumaPitch * ((h + 1) / 2)) * 2;
     const uint64_t depthUpload = align256(w * 4) * h * 3;
