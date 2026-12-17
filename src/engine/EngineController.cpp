@@ -35,6 +35,7 @@
 #include "veyra/engine/LiveContentLagReserve.h"
 #include "veyra/engine/RealtimePreviewScheduling.h"
 #include "veyra/engine/CaptureHalfRate.h"
+#include "veyra/engine/CapturePictureCompare.h"
 #include "veyra/engine/ContentDedup.h"
 #include "veyra/engine/CapturePreviewClock.h"
 #include "veyra/engine/CaptureReconnectBudget.h"
@@ -3713,8 +3714,12 @@ void EngineController::run(HWND window,std::wstring path,PlayerOptions options,s
                     !presentSinkFrameGeneration(options.settings.frameGenerationBackend)&&!legacyAutoCaptureTiming&&
                     !legacyLivePacing&&adaptiveCapturePhase&&!options.settings.pacingRepair;
                 // The callback compares whole pictures only while dedup or the 60->30 phase needs them.
+                // UltraLow keeps that capture-path compare off (CapturePictureCompare.h).
                 // Also retain first unread copy for 60->30 compatible mode (#401) so repeats don't overwrite the new frame.
-                if(physicalCapture)captureSource.setPictureCompare(dedupActive||halfRate,captureCadenceRepair||(halfRate&&skipHalfRateRepeats));
+                const auto pictureCompare=capturePictureComparePolicy(
+                    dedupActive,halfRate,captureCadenceRepair,skipHalfRateRepeats,
+                    presentationEffective.latencyProfile==LatencyProfile::UltraLow);
+                if(physicalCapture)captureSource.setPictureCompare(pictureCompare.enabled,pictureCompare.retainFirstUnread);
                 const bool hasDriverPts=!pkt.pts.isUnknown();
                 const int64_t driverPts100ns=hasDriverPts?pkt.pts.to100ns():0;
                 const auto capturePeriod=liveSourceInterval100ns(pipeline::Rational::unknown(),activeSource->info().averageFps);
