@@ -258,6 +258,13 @@ target_compile_features(veyra_rtx4060ti_profile_tests PRIVATE cxx_std_20)
 target_include_directories(veyra_rtx4060ti_profile_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
 veyra_apply_warnings(veyra_rtx4060ti_profile_tests)
 
+# Capture-path pictureCompare arming for ContentRate / UltraLow. Header only.
+add_executable(veyra_capture_picture_compare_tests tests/unit/CapturePictureCompareTests.cpp)
+target_compile_features(veyra_capture_picture_compare_tests PRIVATE cxx_std_20)
+target_include_directories(veyra_capture_picture_compare_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+veyra_apply_warnings(veyra_capture_picture_compare_tests)
+add_test(NAME veyra_capture_picture_compare COMMAND veyra_capture_picture_compare_tests)
+
 # Settings -> Compare with original: CSV reading and the side-by-side numbers,
 # checked against tools/measurement_harness/host_compare.py. Header only, no Qt.
 add_executable(veyra_version_compare_tests tests/unit/VersionCompareReportTests.cpp)
@@ -1814,6 +1821,8 @@ if(VEYRA_BUILD_QML_UI AND Qt6_FOUND)
   add_dependencies(veyra_qml_ui veyra_version_compare_tests veyra_slowmo_delay_tests veyra_image_quality_tests)
   # Header-only suites from upstream 2.2.5, built with the player so Windows CI runs them.
   add_dependencies(veyra_qml_ui veyra_content_peak_tests veyra_hotkey_cycle_tests)
+  # ContentRate / UltraLow pictureCompare policy: registered in ctest, built with the player.
+  add_dependencies(veyra_qml_ui veyra_capture_picture_compare_tests)
   if(TARGET veyra_gpu_overlay_tests)
     add_dependencies(veyra_qml_ui veyra_gpu_overlay_tests)
   endif()
