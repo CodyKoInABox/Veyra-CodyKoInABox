@@ -147,19 +147,20 @@ inline void applyRtx4060TiFreshProfile(EnhancementSettings& settings) {
 // ALLOW_TEARING) on that chain. Automatic is Present(0, 0) and does not
 // pass the tearing flag. The variable-refresh switch turns Automatic into
 // VSync, which waits on the latency object.
-// Tearing keeps the latency cap at 3 and does not wait. A cap of 1 makes
-// Present block once one frame is queued (dxgiMaximumFrameLatency). The
-// output cap stays off: a cap holds a finished frame until its grid time.
+// Tearing + UltraLow lowers the latency cap to 2 and does not wait. A cap of
+// 1 makes Present block once one frame is queued (dxgiMaximumFrameLatency).
+// The output cap stays off: a cap holds a finished frame until its grid time.
 // customFps is the panel rate so a later Custom cap does not start at 60.
 // LiveCapturePacer does not hold in this mode (liveCapturePaceHolds).
 // UltraLow is the capture profile that caps the content-lag reserve at a
 // quarter of the transport interval, slews the FG phase down faster, caps
 // the heavy-load deadline margin at 1.2 ms, and starts the FG-rejection
-// hold at 0.4 s. It does not change the present flags. DisplayLockedPacing
-// stays off here: it requires Automatic sync, no driver VRR, and a period
-// of at least 55000 (about 181.8 Hz). Tearing fails the sync check, and
-// 200 Hz is 50000. 180 Hz fixed Automatic can still lock; this seed does
-// not lower that floor.
+// hold at 0.4 s. With tearing it also selects DXGI maximumFrameLatency 2;
+// present flags (sync interval / ALLOW_TEARING) stay the tearing contract.
+// DisplayLockedPacing stays off here: it requires Automatic sync, no driver
+// VRR, and a period of at least 55000 (about 181.8 Hz). Tearing fails the
+// sync check, and 200 Hz is 50000. 180 Hz fixed Automatic can still lock;
+// this seed does not lower that floor.
 inline PresentationSettings rtx4060TiFreshPresentation() {
     PresentationSettings p;
     p.display = DisplaySync::Tearing;
@@ -171,9 +172,9 @@ inline PresentationSettings rtx4060TiFreshPresentation() {
 }
 
 constexpr bool rtx4060TiTearingPresentContract() {
-    const auto present = swapchainPresent(false, true, true);
+    const auto present = swapchainPresent(false, true, true, true);
     return present.syncInterval == 0 && present.allowTearing &&
-        present.maximumFrameLatency == 3 && !present.waitForLatencyObject;
+        present.maximumFrameLatency == 2 && !present.waitForLatencyObject;
 }
 
 // Tight pixel product of the textures EnhanceGraph::createResources allocates

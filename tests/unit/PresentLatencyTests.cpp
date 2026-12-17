@@ -21,9 +21,24 @@ int main() {
           "VSync is Present(1, 0) with latency 1 even if tearing was also requested");
     const auto tearing = swapchainPresent(false, true, true);
     check(tearing.syncInterval == 0 && tearing.allowTearing && tearing.maximumFrameLatency == 3 && !tearing.waitForLatencyObject,
-          "Tearing is Present(0, ALLOW_TEARING) and does not wait");
+          "Tearing without UltraLow is Present(0, ALLOW_TEARING), latency 3, and does not wait");
+    const auto tearingUltraLow = swapchainPresent(false, true, true, true);
+    check(tearingUltraLow.syncInterval == 0 && tearingUltraLow.allowTearing && tearingUltraLow.maximumFrameLatency == 2 &&
+              !tearingUltraLow.waitForLatencyObject,
+          "Tearing + UltraLow keeps ALLOW_TEARING and lowers latency to 2 without waiting");
+    check(swapchainPresent(false, false, true, true).maximumFrameLatency == 3,
+          "UltraLow on Automatic keeps latency 3");
+    check(swapchainPresent(true, false, true, true).maximumFrameLatency == 1 &&
+              swapchainPresent(true, false, true, true).waitForLatencyObject,
+          "UltraLow on VSync keeps latency 1 and still waits");
     check(!swapchainPresent(false, true, false).allowTearing, "tearing flag is off when the swap chain has no tearing support");
+    check(swapchainPresent(false, true, false, true).maximumFrameLatency == 3,
+          "UltraLow without tearing support does not lower the latency cap");
     check(dxgiMaximumFrameLatency(true) == 1 && dxgiMaximumFrameLatency(false) == 3, "latency cap is 1 only while the owner waits");
+    check(dxgiMaximumFrameLatency(false, true, true) == 2, "tearing + UltraLow selects latency 2");
+    check(dxgiMaximumFrameLatency(false, true, false) == 3 && dxgiMaximumFrameLatency(false, false, true) == 3,
+          "Smooth/Balanced and non-tearing UltraLow stay at latency 3");
+    check(dxgiMaximumFrameLatency(true, true, true) == 1, "VSync wait never uses the tearing UltraLow cap of 2");
 
     check(!deferMailboxWhilePresentQueued(false, false, 1), "file and streamed lookahead may queue while a batch waits");
     check(!deferMailboxWhilePresentQueued(true, true, 1), "frame generation keeps its own lookahead");
