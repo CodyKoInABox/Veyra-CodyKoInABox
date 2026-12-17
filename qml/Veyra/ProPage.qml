@@ -27,7 +27,6 @@ VPage {
     signal requestFullscreen()
     signal requestGuide()
     signal requestDiagnostics()
-    signal requestSettingsSection(string sec)
     signal requestNrTuning(int nodeIndex, string initialTab)
     property bool controllerPanelAvailable: false
     property bool controllerPanelOpen: false
@@ -663,13 +662,6 @@ VPage {
                 maxTextWidth: head.compactActions ? 84 : 0
                 enabled: !replay.saving && held > 0
                 onClicked: veyra.saveReplay("pro-button")
-            }
-            VButton {
-                visible: false
-                objectName: "pro-record-settings"
-                icon: true; ghost: true; iconName: "settings"
-                tip: qsTr("Recording, Replay & Virtual Camera Settings")
-                onClicked: root.requestSettingsSection("record")
             }
             ControllerPanelButton {
                 objectName: "pro-controller-panel"
